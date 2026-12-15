@@ -5,6 +5,9 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
+import net.minecraft.client.renderer.BindGroupLayouts;
+import net.minecraft.client.renderer.pipeline.variant.TerrainRenderPipelineVariant;
 import com.mojang.renderpearl.api.pipeline.BlendFactor;
 import com.mojang.renderpearl.api.pipeline.BlendOp;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
@@ -422,8 +425,16 @@ public final class MetalShaders {
     private Vec3 shadowCullCamera = Vec3.ZERO;
 
     /** One captured terrain multidraw from the main pass. Contents addresses point at shared memory. */
+    /**
+     * 26.4 terrain: the per-section instance data (ChunkPosition, ChunkVisibility, BufferStartOffsets) is vertex buffer
+     * slot 0; the faces themselves are read from the TerrainVertexBuffer texel buffer (terrain_vertex.metal).
+     */
+    static final int SECTION_SLOT = 0;
+
     record TerrainDraw(
-        int kind, int[] shadowDescriptor, long vertexBuffer, long vertexOffset, long instanceBuffer, long instanceOffset, long indexBuffer,
+        // vertexData: the MTLBuffer behind TerrainVertexBuffer (a view of it is made when the draw is replayed).
+        int kind, int[] shadowDescriptor, long vertexData, long vertexDataOffset, long vertexDataLength, long instanceBuffer, long instanceOffset,
+        long indexBuffer,
         int indexType, long commands, long commandsOffset, int drawCount, long globals, long globalsOffset, long projectionContents,
         long terrainContents, long fogContents, long atlas, long atlasSampler,
         // For culling sections in the shadow passes: CPU addresses of the draw arguments and of the per-section instance
@@ -788,7 +799,7 @@ public final class MetalShaders {
 
     /** Keep vanilla fog for blindness/darkness and when another graphics backend is active. */
     public static boolean usesWaterScattering(final Camera camera) {
-        if (!ENABLED || !"Metal".equals(RenderSystem.getDevice().getDeviceInfo().backendName()) || camera.getFluidInCamera() != FogType.WATER) {
+        if (!ENABLED || !"Metal".equals(RenderSystem.getDevice().getDeviceInfo().backendName()) || camera.getFogType() != FogType.WATER) {
             return false;
         }
         return !(camera.entity() instanceof LivingEntity living
@@ -801,7 +812,7 @@ public final class MetalShaders {
         Camera camera = minecraft.gameRenderer.mainCamera();
         if (!ENABLED || minecraft.level == null || !camera.isInitialized()
             || minecraft.level.dimensionType().skybox() != DimensionType.Skybox.OVERWORLD
-            || camera.getFluidInCamera() != FogType.NONE) return false;
+            || camera.getFogType() != FogType.NONE) return false;
         return !(camera.entity() instanceof LivingEntity living
             && (living.hasEffect(MobEffects.BLINDNESS) || living.hasEffect(MobEffects.DARKNESS)));
     }
@@ -840,7 +851,7 @@ public final class MetalShaders {
             }
             String source = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             // Metal runtime compilation has no resource include path; expand our shared headers here.
-            for (String header : new String[]{"frame.metal", "shadow.metal", "water.metal", "reflection.metal", "water_surface.metal", "atmosphere.metal", "foliage.metal", "ao.metal"}) {
+            for (String header : new String[]{"frame.metal", "shadow.metal", "water.metal", "reflection.metal", "water_surface.metal", "atmosphere.metal", "terrain_vertex.metal", "foliage.metal", "ao.metal"}) {
                 String include = "#include \"" + header + "\"";
                 if (source.contains(include)) {
                     source = source.replace(include, loadSource(header));
@@ -895,12 +906,20 @@ public final class MetalShaders {
         return ENABLED && pipelineName.equals("minecraft:pipeline/opaque_particle");
     }
 
+    /**
+     * The Metal slots Ciderlight's terrain shaders bind the uniforms of {@link #indicesFor(List)} at, whatever indices
+     * vanilla gives them: 26.4 terrain pipelines have more uniforms than the six of 26.3, and their order follows shader
+     * reflection, so vanilla's indices could reach the frame slots (FIRST_FRAME_SLOT and up). The last, the face data,
+     * is a vertex-stage texture, where no frame resource lives.
+     */
+    static final int[] TERRAIN_SLOTS = {0, 1, 2, 3, 4, 5, 6};
+
     /** Uniform slot of each named Minecraft uniform block, in the order the terrain shader expects. */
-    static int[] indicesFor(final List<BindGroupLayout.UniformDescription> uniforms) {
-        return indicesFor(uniforms, "Globals", "Projection", "TerrainUniform", "Fog", "Sampler2", "Sampler0");
+    static int[] indicesFor(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms) {
+        return indicesFor(uniforms, "Globals", "Projection", "TerrainUniform", "Fog", "Sampler2", "Sampler0", "TerrainVertexBuffer");
     }
 
-    static int[] indicesFor(final List<BindGroupLayout.UniformDescription> uniforms, final String... names) {
+    static int[] indicesFor(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms, final String... names) {
         int[] result = new int[names.length];
         for (int n = 0; n < names.length; n++) {
             result[n] = -1;
@@ -924,6 +943,7 @@ public final class MetalShaders {
         b.append("#define IDX_FOG ").append(idx[3]).append('\n');
         b.append("#define IDX_LIGHTMAP ").append(idx[4]).append('\n');
         b.append("#define IDX_ATLAS ").append(idx[5]).append('\n');
+        b.append("#define IDX_TERRAIN_VERTICES ").append(idx[6]).append('\n');
         if (kind == KIND_CUTOUT) {
             b.append("#define ALPHA_CUTOUT 0.5\n");
         }
@@ -946,7 +966,7 @@ public final class MetalShaders {
      * Compiles the replacement opaque-particle shader library (particle.metal), which lights particles like terrain;
      * returns its library handle. Throws if the pipeline's uniforms would overlap the slots bindFrame fills.
      */
-    long compileParticleLibrary(final List<BindGroupLayout.UniformDescription> uniforms) {
+    long compileParticleLibrary(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms) {
         if (uniforms.size() > FIRST_FRAME_SLOT) {
             throw new IllegalStateException("too many uniforms (" + uniforms.size() + ")");
         }
@@ -959,53 +979,53 @@ public final class MetalShaders {
     }
 
     /** Compiles the replacement terrain shader library for a pipeline; returns its library handle. */
-    long compileTerrainLibrary(final List<BindGroupLayout.UniformDescription> uniforms, final int kind, final String vertexLayout) {
-        int[] idx = indicesFor(uniforms);
+    long compileTerrainLibrary(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms, final int kind, final String vertexLayout) {
+        indicesFor(uniforms); // throws if one is missing
         synchronized (this) {
             if (this.uniformIndices == null) {
-                this.uniformIndices = idx;
+                this.uniformIndices = TERRAIN_SLOTS;
                 this.vertexLayout = vertexLayout;
             }
         }
-        return MetalNative.libraryCreate(this.device.context(), vertexLayout + header(idx, kind) + this.terrainSource);
+        return MetalNative.libraryCreate(this.device.context(), vertexLayout + header(TERRAIN_SLOTS, kind) + this.terrainSource);
     }
 
+    /** Metal pixel format of the terrain face data texel buffer (TerrainVertexBuffer). */
+    static final int TERRAIN_VERTEX_FORMAT = MetalConst.format(BindGroupLayouts.TERRAIN_VERTEX_TEXEL_FORMAT);
+
     /**
-     * Where the waving-foliage code finds a vertex's position and UV when it reads a neighbouring vertex straight from
-     * the chunk vertex buffer. Empty (no waving) unless the layout is the expected float3 position and float2 UV in
-     * vertex buffer slot 0.
+     * How terrain_vertex.metal finds a face in TerrainVertexBuffer: the sizes of a face record and of a baked quad, in
+     * texels, from the variant's own numbers (as vanilla's PER_FACE_INCREMENT defines). Also checks the per-section
+     * instance data has the layout the shader reads (ChunkPosition, ChunkVisibility, BufferStartOffsets in slot 0).
      */
-    static String vertexLayoutDefines(final com.mojang.renderpearl.backend.api.BackendRenderPipeline.CreateInfo info) {
-        if (!WAVING) {
-            return "";
-        }
-        int stride = -1;
+    static String vertexLayoutDefines(final CompiledRenderPipeline.CreateInfo info, final int kind) {
+        boolean instanced = false;
         for (var vb : info.vertexBuffers()) {
-            if (vb.bufferSlot() == 0 && vb.stepRate() == 0) {
-                stride = vb.stride();
-            }
+            instanced |= vb.bufferSlot() == SECTION_SLOT && vb.stepRate() == 1;
         }
-        int pos = -1;
-        int uv = -1;
+        GpuFormat[] expected = {GpuFormat.RGB32_SINT, GpuFormat.R32_FLOAT, GpuFormat.RG32_SINT};
+        int matched = 0;
         for (var attrib : info.attribBindings()) {
-            if (attrib.bufferSlot() != 0) {
-                continue;
-            }
-            if (attrib.location() == 0 && attrib.format() == GpuFormat.RGB32_FLOAT) {
-                pos = attrib.offset();
-            } else if (attrib.location() == 2 && attrib.format() == GpuFormat.RG32_FLOAT) {
-                uv = attrib.offset();
+            if (attrib.bufferSlot() == SECTION_SLOT && attrib.location() < expected.length && attrib.format() == expected[attrib.location()]) {
+                matched++;
             }
         }
-        if (stride <= 0 || pos < 0 || uv < 0) {
-            LOGGER.warn("Ciderlight shaders: unexpected terrain vertex layout in {}, foliage will not wave", info.name());
-            return "";
+        if (!instanced || matched != expected.length) {
+            throw new IllegalStateException("unexpected terrain section layout in " + info.name());
         }
-        String defines = "#define MC_VERTEX_STRIDE " + stride + "u\n#define MC_UV_OFFSET " + uv + "\n#define MC_POS_OFFSET " + pos + "\n";
-        if (MetalDebug.ENABLED) {
-            LOGGER.info("Ciderlight shaders: waving foliage for {} ({})", info.name(), defines.replace('\n', ' '));
+        TerrainRenderPipelineVariant variant = switch (kind) {
+            case KIND_SOLID -> TerrainRenderPipelineVariant.SOLID;
+            case KIND_CUTOUT -> TerrainRenderPipelineVariant.CUTOUT;
+            default -> TerrainRenderPipelineVariant.TRANSLUCENT;
+        };
+        int texel = BindGroupLayouts.TERRAIN_VERTEX_TEXEL_FORMAT.blockSize();
+        String defines = "#define MC_FACE_TEXELS " + variant.vertexFaceSize() / texel
+            + "\n#define MC_BAKED_FACE_TEXELS " + variant.vertexBakedFaceSize() / texel
+            + "\n#define MC_BAKED_CORNER_TEXELS " + variant.vertexBakedFaceSize() / 4 / texel + "\n";
+        if (WAVING) {
+            defines += "#define MC_WAVING 1\n" + (Boolean.getBoolean("ciderlight.wavingDebug") ? "#define MC_WAVING_DEBUG 1\n" : "");
         }
-        return defines + (Boolean.getBoolean("ciderlight.wavingDebug") ? "#define MC_WAVING_DEBUG 1\n" : "");
+        return defines;
     }
 
     // ---- per-frame flow ----
@@ -1974,8 +1994,7 @@ public final class MetalShaders {
                 }
                 MetalNative.passSetPipeline(enc, this.shadowTranslucentState, 0L, false, false, 0.0F, 0.0F);
             }
-            MetalNative.passSetVertexBuffer(enc, 0, draw.vertexBuffer(), draw.vertexOffset());
-            MetalNative.passSetVertexBuffer(enc, 1, draw.instanceBuffer(), draw.instanceOffset());
+            this.bindTerrainVertices(enc, idx, draw);
             MetalNative.passSetBuffer(enc, idx[0], draw.globals(), draw.globalsOffset(), MetalConst.STAGE_VERTEX);
             MetalNative.passSetTexture(enc, idx[5], draw.atlas(), draw.atlasSampler(), MetalConst.STAGE_FRAGMENT);
             this.drawShadowSections(enc, draw, cullUniforms);
@@ -2063,6 +2082,13 @@ public final class MetalShaders {
         }
     }
 
+    /** Binds a captured terrain draw's section instances and its face data (as a texel buffer) for the vertex stage. */
+    private void bindTerrainVertices(final long enc, final int[] idx, final TerrainDraw draw) {
+        MetalNative.passSetVertexBuffer(enc, SECTION_SLOT, draw.instanceBuffer(), draw.instanceOffset());
+        long view = this.device.texelBufferView(draw.vertexData(), draw.vertexDataOffset(), draw.vertexDataLength(), TERRAIN_VERTEX_FORMAT);
+        MetalNative.passSetTexture(enc, idx[6], view, 0L, MetalConst.STAGE_VERTEX);
+    }
+
     private void drawOpaqueShadowCasters(final long enc, final int[] idx, @Nullable final MemorySegment uniforms) {
         int currentKind = -1;
         for (TerrainDraw draw : this.terrainDraws) {
@@ -2073,8 +2099,7 @@ public final class MetalShaders {
                 currentKind = draw.kind();
                 MetalNative.passSetPipeline(enc, this.terrainShadowState(draw), this.shadowDepthState, false, false, 1.0F, 2.0F);
             }
-            MetalNative.passSetVertexBuffer(enc, 0, draw.vertexBuffer(), draw.vertexOffset());
-            MetalNative.passSetVertexBuffer(enc, 1, draw.instanceBuffer(), draw.instanceOffset());
+            this.bindTerrainVertices(enc, idx, draw);
             MetalNative.passSetBuffer(enc, idx[0], draw.globals(), draw.globalsOffset(), MetalConst.STAGE_VERTEX);
             if (draw.kind() == KIND_CUTOUT) {
                 MetalNative.passSetTexture(enc, idx[5], draw.atlas(), draw.atlasSampler(), MetalConst.STAGE_FRAGMENT);

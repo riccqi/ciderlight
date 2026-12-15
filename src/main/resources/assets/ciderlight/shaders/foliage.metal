@@ -4,12 +4,10 @@
 // Which blocks wave is decided on the CPU (MetalShaders.updateFoliageMap) from block tags and classes: every
 // sprite those blocks' models use is marked in a small grid over the block atlas, one byte per grid cell.
 // The vertex shader finds its quad's sprite from the middle of the quad's UVs (a vertex's own UV sits on the
-// sprite's border, shared with the neighbouring sprite): the diagonally opposite vertex of the quad is read
-// straight from the vertex buffer. MC_VERTEX_STRIDE, MC_UV_OFFSET and MC_POS_OFFSET describe the chunk
-// vertex layout; without them (an unexpected layout) nothing waves.
+// sprite's border, shared with the neighbouring sprite): the diagonally opposite corner of the face is decoded from
+// the terrain face data (opposite_corner in terrain_vertex.metal). Nothing waves unless MC_WAVING is defined.
 
 #define IDX_FOLIAGE 13
-#define IDX_RAW_VERTICES 16 // the backend binds vertex buffer slot 0 at Metal buffer index 16
 
 #define FOLIAGE_NONE 0
 #define FOLIAGE_LEAVES 1      // whole block moves
@@ -61,30 +59,27 @@ static float3 wind_field(float3 p, float t, float rain) {
     return w * (1.0 + 0.7 * rain);
 }
 
-// Displacement of this vertex in blocks. chunkPos + localPos is its absolute world position, cameraDistance its
-// distance from the camera; skyLight is UV2.y (0..240).
-static float3 foliage_offset(int3 chunkPos, float3 localPos, float cameraDistance, float2 uv, float skyLight, uint vertexId,
-                             uint baseVertex, const device uchar *raw, const device uchar *map, constant FrameData &frame) {
-#if defined(MC_VERTEX_STRIDE) && defined(MC_UV_OFFSET) && defined(MC_POS_OFFSET)
+// Displacement of this vertex in blocks. Its absolute world position is ChunkPosition + Position; cameraDistance is
+// its distance from the camera.
+static float3 foliage_offset(VertexIn in, float cameraDistance, TerrainVertices vertices, const device uchar *map,
+                             constant FrameData &frame) {
+#ifdef MC_WAVING
     if (cameraDistance >= FOLIAGE_FADE_END) {
         return float3(0.0);
     }
-    // Terrain is drawn as quads (indices 4q..4q+3 relative to the base vertex); vertex i's diagonal partner is i ^ 2.
-    uint opposite = baseVertex + ((vertexId - baseVertex) ^ 2u);
-    const device uchar *v = raw + opposite * MC_VERTEX_STRIDE;
-    float2 oppositeUV = float2(*(const device packed_float2 *)(v + MC_UV_OFFSET));
-    int kind = foliage_kind(map, (uv + oppositeUV) * 0.5);
+    float2 oppositeUV;
+    float oppositeY = opposite_corner(vertices, in, oppositeUV);
+    int kind = foliage_kind(map, (in.UV0 + oppositeUV) * 0.5);
     if (kind == FOLIAGE_NONE) {
         return float3(0.0);
     }
-    float oppositeY = (*(const device packed_float3 *)(v + MC_POS_OFFSET)).y;
     // Height above the quad's lowest edge: 0 at the ground, 1 at the top of a cross-shaped plant. Flat quads
     // (petals, lily pads) stay put.
-    float rise = saturate(localPos.y - oppositeY);
-    float3 absPos = float3(chunkPos) + localPos;
+    float rise = saturate(in.Position.y - oppositeY);
+    float3 absPos = float3(in.ChunkPosition) + in.Position;
     float3 w = wind_field(absPos, frame.params.x, frame.params.y);
     // No wind deep underground (lush caves); fades in over the first few sky light levels.
-    float open = saturate(skyLight / 64.0);
+    float open = saturate(in.UV2.y / 64.0);
     float3 offset;
     if (kind == FOLIAGE_LEAVES) {
         offset = float3(w.x * 0.04, w.y * 0.025, w.z * 0.04);
@@ -100,13 +95,13 @@ static float3 foliage_offset(int3 chunkPos, float3 localPos, float cameraDistanc
 #endif
 }
 
-#if defined(MC_WAVING_DEBUG) && defined(MC_VERTEX_STRIDE)
+#if defined(MC_WAVING_DEBUG) && defined(MC_WAVING)
 // -Dciderlight.wavingDebug=true: colour terrain by foliage kind (grey still, green leaves, yellow plants, red/blue
 // lower/upper halves, magenta hanging).
-static float3 foliage_debug_color(float2 uv, uint vertexId, uint baseVertex, const device uchar *raw, const device uchar *map) {
-    uint opposite = baseVertex + ((vertexId - baseVertex) ^ 2u);
-    float2 oppositeUV = float2(*(const device packed_float2 *)(raw + opposite * MC_VERTEX_STRIDE + MC_UV_OFFSET));
+static float3 foliage_debug_color(VertexIn in, TerrainVertices vertices, const device uchar *map) {
+    float2 oppositeUV;
+    opposite_corner(vertices, in, oppositeUV);
     const float3 colors[6] = {float3(0.2), float3(0, 1, 0), float3(1, 1, 0), float3(1, 0, 0), float3(0, 0, 1), float3(1, 0, 1)};
-    return colors[clamp(foliage_kind(map, (uv + oppositeUV) * 0.5), 0, 5)];
+    return colors[clamp(foliage_kind(map, (in.UV0 + oppositeUV) * 0.5), 0, 5)];
 }
 #endif

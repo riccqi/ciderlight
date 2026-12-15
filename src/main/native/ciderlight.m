@@ -1213,10 +1213,15 @@ EXPORT void mc_clear_region(void *framePtr, void *colorPtr, void *depthPtr, int 
 
 // colors: nColor texture pointers (NULL = unused slot); colorMips: mip level per attachment;
 // clearMask bit c = clear color attachment c with clearColors[c*4..c*4+3]; discardMask bit c = the pass writes every
-// pixel of attachment c, so its previous contents need not be loaded into tile memory.
+// pixel of attachment c, so its previous contents need not be loaded into tile memory; storeDiscardMask bit c = nothing
+// reads attachment c after the pass (renderpearl's "don't store"), so it stays in tile memory and is never written out.
+// depthFlags: MC_DEPTH_CLEAR, MC_DEPTH_DONT_LOAD, MC_DEPTH_DONT_STORE.
+#define MC_DEPTH_CLEAR 1
+#define MC_DEPTH_DONT_LOAD 2
+#define MC_DEPTH_DONT_STORE 4
 EXPORT void *mc_pass_begin(void *framePtr, int nColor, void **colors, const int *colorMips, int clearMask, int discardMask,
-                           const float *clearColors, void *depthPtr, int depthMip, int clearDepthFlag, double clearDepth,
-                           int width, int height) {
+                           int storeDiscardMask, const float *clearColors, void *depthPtr, int depthMip, int depthFlags,
+                           double clearDepth, int width, int height) {
     @autoreleasepool {
         MCFrame *frame = BORROW(MCFrame *, framePtr);
         mc_end_blit(frame);
@@ -1226,7 +1231,7 @@ EXPORT void *mc_pass_begin(void *framePtr, int nColor, void **colors, const int 
             MTLRenderPassColorAttachmentDescriptor *ca = rp.colorAttachments[c];
             ca.texture = BORROW(id<MTLTexture>, colors[c]);
             ca.level = (NSUInteger)colorMips[c];
-            ca.storeAction = MTLStoreActionStore;
+            ca.storeAction = storeDiscardMask & (1 << c) ? MTLStoreActionDontCare : MTLStoreActionStore;
             if (clearMask & (1 << c)) {
                 ca.loadAction = MTLLoadActionClear;
                 ca.clearColor = MTLClearColorMake(clearColors[c * 4], clearColors[c * 4 + 1], clearColors[c * 4 + 2], clearColors[c * 4 + 3]);
@@ -1235,7 +1240,13 @@ EXPORT void *mc_pass_begin(void *framePtr, int nColor, void **colors, const int 
             }
         }
         if (depthPtr != NULL) {
-            mc_set_depth_attachment(rp, BORROW(id<MTLTexture>, depthPtr), clearDepthFlag ? MTLLoadActionClear : MTLLoadActionLoad, clearDepth);
+            MTLLoadAction depthLoad = depthFlags & MC_DEPTH_CLEAR ? MTLLoadActionClear
+                : depthFlags & MC_DEPTH_DONT_LOAD ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            mc_set_depth_attachment(rp, BORROW(id<MTLTexture>, depthPtr), depthLoad, clearDepth);
+            if (depthFlags & MC_DEPTH_DONT_STORE) {
+                rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+                if (rp.stencilAttachment.texture != nil) rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+            }
             rp.depthAttachment.level = (NSUInteger)depthMip;
             rp.stencilAttachment.level = (NSUInteger)depthMip;
         }

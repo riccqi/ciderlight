@@ -64,7 +64,7 @@ public class MetalBackend implements GpuBackend {
     }
 
     @Override
-    public GpuDevice createDevice(final GpuDebugOptions debugOptions) throws BackendCreationException {
+    public GpuDevice createDevice(final String applicationName, final int applicationVersion, final GpuDebugOptions debugOptions) throws BackendCreationException {
         long context;
         try {
             context = MetalNative.contextCreate();
@@ -82,8 +82,10 @@ public class MetalBackend implements GpuBackend {
         if ((MetalNative.GPU_PROFILE || HitchTrace.ENABLED) && !MetalNative.profileEnable(context, MetalNative.GPU_PROFILE)) {
             LOGGER.warn("Ciderlight: this GPU has no timestamp counters, no GPU profile");
         }
-        MetalDevice device = new MetalDevice(context, debugOptions.useLabels());
+        // 26.4.1 dropped GpuDebugOptions.useLabels(); labels stay off unless asked for, as they were by default before.
+        boolean labels = debugOptions.useValidationLayers() || Boolean.getBoolean("ciderlight.debug");
+        MetalDevice device = new MetalDevice(context, labels);
         LOGGER.info("Ciderlight: created Metal device {}", device.getDeviceInfo().name());
-        return new FrontendGpuDevice(device);
+        return new FrontendGpuDevice(device, debugOptions);
     }
 }

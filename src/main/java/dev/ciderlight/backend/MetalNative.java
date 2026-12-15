@@ -119,7 +119,7 @@ public final class MetalNative {
             blitTextureToTexture = fn("mc_blit_texture_to_texture", v(P, P, P, I, I, I, I, I, I, I), CRITICAL);
             clearTexture = fn("mc_clear_texture", v(P, P, I, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_DOUBLE));
             clearRegion = fn("mc_clear_region", v(P, P, P, I, I, I, I, I, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
-            passBegin = fn("mc_pass_begin", r(P, P, I, ADDRESS, ADDRESS, I, I, ADDRESS, P, I, I, JAVA_DOUBLE, I, I), CRITICAL);
+            passBegin = fn("mc_pass_begin", r(P, P, I, ADDRESS, ADDRESS, I, I, I, ADDRESS, P, I, I, JAVA_DOUBLE, I, I), CRITICAL);
             passEnd = fn("mc_pass_end", v(P), CRITICAL);
             passPushDebug = fn("mc_pass_push_debug", v(P, ADDRESS));
             passPopDebug = fn("mc_pass_pop_debug", v(P), CRITICAL);
@@ -577,21 +577,28 @@ public final class MetalNative {
         long frame, long[] colors, int[] colorMips, int clearMask, float[] clearColors, long depth, int depthMip, boolean clearDepth,
         double clearDepthValue, int width, int height
     ) {
-        return passBegin(frame, colors, colorMips, clearMask, 0, clearColors, depth, depthMip, clearDepth, clearDepthValue, width, height);
+        return passBegin(frame, colors, colorMips, clearMask, 0, 0, clearColors, depth, depthMip, clearDepth ? DEPTH_CLEAR : 0, clearDepthValue,
+            width, height);
     }
+
+    /** mc_pass_begin's depth flags. */
+    public static final int DEPTH_CLEAR = 1;
+    public static final int DEPTH_DONT_LOAD = 2;
+    public static final int DEPTH_DONT_STORE = 4;
 
     /**
      * A pass without depth whose full-screen draw writes every pixel of each color target (mip 0) without reading it:
      * their previous contents are not loaded into tile memory.
      */
     public static long passBeginOverwrite(long frame, long[] colors, int width, int height) {
-        return passBegin(frame, colors, new int[colors.length], 0, (1 << colors.length) - 1, new float[colors.length * 4], 0L, 0, false, 0.0,
+        return passBegin(frame, colors, new int[colors.length], 0, (1 << colors.length) - 1, 0, new float[colors.length * 4], 0L, 0, 0, 0.0,
             width, height);
     }
 
-    private static long passBegin(
-        long frame, long[] colors, int[] colorMips, int clearMask, int discardMask, float[] clearColors, long depth, int depthMip,
-        boolean clearDepth, double clearDepthValue, int width, int height
+    /** Full control over load and store actions: discardMask/storeDiscardMask per color attachment, depthFlags DEPTH_*. */
+    public static long passBegin(
+        long frame, long[] colors, int[] colorMips, int clearMask, int discardMask, int storeDiscardMask, float[] clearColors, long depth,
+        int depthMip, int depthFlags, double clearDepthValue, int width, int height
     ) {
         try {
             return (long) Handles.passBegin.invokeExact(
@@ -601,10 +608,11 @@ public final class MetalNative {
                 MemorySegment.ofArray(colorMips),
                 clearMask,
                 discardMask,
+                storeDiscardMask,
                 MemorySegment.ofArray(clearColors),
                 depth,
                 depthMip,
-                clearDepth ? 1 : 0,
+                depthFlags,
                 clearDepthValue,
                 width,
                 height

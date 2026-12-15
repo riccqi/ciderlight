@@ -15,6 +15,7 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.backend.api.GpuDeviceBackend;
 import com.mojang.renderpearl.backend.api.GpuSurfaceBackend;
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
@@ -58,7 +59,7 @@ public class MetalDevice implements GpuDeviceBackend {
             "Metal",
             1.0F,
             new DeviceLimits(16, 256, 16384, limits[0], Integer.MAX_VALUE, 8, Integer.MAX_VALUE),
-            new DeviceFeatures(true, true, true, false, true, true, true, true),
+            new DeviceFeatures(false, true, true, true, false, true, true, true, true),
             Set.of("MTLGPUFamilyApple" + (limits[3] != 0 ? "7" : "?"), limits[2] != 0 ? "UnifiedMemory" : "DiscreteMemory"),
             // Apple GPUs need the explicit-depth invariance path, same as the Vulkan backend on Apple Silicon.
             new HintsAndWorkarounds(false, false, true, false),
@@ -98,7 +99,7 @@ public class MetalDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public GpuSurfaceBackend createSurface(final long windowHandle, final BooleanSupplier isIconified) {
+    public GpuSurfaceBackend createSurface(final long windowHandle, final BooleanSupplier isIconified, final boolean dxgi) {
         return new MetalSurface(this, windowHandle);
     }
 
@@ -159,7 +160,7 @@ public class MetalDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public BackendRenderPipeline.Pending compilePipeline(final BackendRenderPipeline.CreateInfo createInfo) {
+    public BackendRenderPipeline.Pending compilePipeline(final CompiledRenderPipeline.CreateInfo createInfo) {
         MetalRenderPipeline pipeline = MetalRenderPipeline.compile(this, createInfo);
         return () -> pipeline;
     }
@@ -182,6 +183,33 @@ public class MetalDevice implements GpuDeviceBackend {
             this.depthStates.put(key, state);
         }
         return state;
+    }
+
+    /**
+     * A texture-buffer view of an aligned range of a buffer, cached for the current submit: the terrain face data of a
+     * captured draw, replayed into the shadow maps (its slice is the whole buffer, so it is always aligned).
+     */
+    long texelBufferView(final long buffer, final long offset, final long length, final int metalFormat) {
+        long submit = this.encoder.currentSubmitIndex();
+        if (submit != this.texelViewsSubmit) {
+            this.texelViews.clear();
+            this.texelViewsSubmit = submit;
+        }
+        TexelViewKey key = new TexelViewKey(buffer, offset, length, metalFormat);
+        Long cached = this.texelViews.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        if (offset % MetalNative.textureBufferAlignment(this.context, metalFormat) != 0L) {
+            throw new IllegalStateException("Unaligned texel buffer range at " + offset);
+        }
+        long view = MetalNative.textureBufferView(buffer, offset, length, metalFormat);
+        if (view == 0L) {
+            throw new IllegalStateException("Failed to create texel buffer view (" + length + " bytes)");
+        }
+        this.encoder.queueForDestroy(() -> MetalNative.release(view));
+        this.texelViews.put(key, view);
+        return view;
     }
 
     /** A texture-buffer view of a slice, cached for the current submit. */
