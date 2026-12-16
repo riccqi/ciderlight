@@ -77,14 +77,20 @@ public final class MetalShaderCompiler {
                 Spvc.spvc_compiler_options_set_bool(options, Spvc.SPVC_COMPILER_OPTION_MSL_FRAMEBUFFER_FETCH_SUBPASS, true);
             }
             check(Spvc.spvc_compiler_install_compiler_options(compiler, options), "install options");
+            // Uniform binding -> tile color slot, for input attachments read with framebuffer fetch.
+            int[] fetchSlots = new int[uniformCount];
+            java.util.Arrays.fill(fetchSlots, -1);
             if (model == EXECUTION_MODEL_FRAGMENT && (outputSlots != null || fetchInputs)) {
-                remap(compiler, stack, ptr, outputSlots, fetchInputs ? inputSlots : NO_SLOTS);
+                remap(compiler, stack, ptr, outputSlots, fetchInputs ? inputSlots : NO_SLOTS, fetchSlots);
             }
 
             SpvcMslResourceBinding binding = SpvcMslResourceBinding.calloc(stack);
             for (int i = 0; i < uniformCount; i++) {
                 Spvc.spvc_msl_resource_binding_init(binding);
-                binding.stage(model).desc_set(0).binding(i).msl_buffer(i).msl_texture(i).msl_sampler(i);
+                // SPIRV-Cross emits a fetched input's [[color(n)]] from its resource binding, which takes precedence
+                // over its InputAttachmentIndex: give it the tile slot there too.
+                int texture = fetchSlots[i] >= 0 ? fetchSlots[i] : i;
+                binding.stage(model).desc_set(0).binding(i).msl_buffer(i).msl_texture(texture).msl_sampler(i);
                 check(Spvc.spvc_compiler_msl_add_resource_binding(compiler, binding), "add resource binding");
             }
             Spvc.spvc_msl_resource_binding_init(binding);
@@ -108,7 +114,7 @@ public final class MetalShaderCompiler {
 
     /** Moves fragment outputs and input attachments to the Metal color slots of the pass the pipeline draws in. */
     private static void remap(final long compiler, final MemoryStack stack, final PointerBuffer ptr, final int @org.jspecify.annotations.Nullable [] outputSlots,
-        final int[] inputSlots) {
+        final int[] inputSlots, final int[] fetchSlots) {
         check(Spvc.spvc_compiler_create_shader_resources(compiler, ptr), "create shader resources");
         long resources = ptr.get(0);
         PointerBuffer list = stack.mallocPointer(1);
@@ -132,6 +138,10 @@ public final class MetalShaderCompiler {
                     throw new IllegalStateException("Input attachment " + index + " is not bound by the subpass");
                 }
                 Spvc.spvc_compiler_set_decoration(compiler, input.id(), Spv.SpvDecorationInputAttachmentIndex, inputSlots[index]);
+                int bindingIndex = Spvc.spvc_compiler_get_decoration(compiler, input.id(), Spv.SpvDecorationBinding);
+                if (bindingIndex >= 0 && bindingIndex < fetchSlots.length) {
+                    fetchSlots[bindingIndex] = inputSlots[index];
+                }
             }
         }
     }

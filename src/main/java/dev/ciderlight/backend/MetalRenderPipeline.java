@@ -69,6 +69,8 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
     private boolean closed;
     /** The depth format of the render pass layout this pipeline was compiled for (D32 when the layout has none). */
     private final int depthFormat;
+    /** The fragment shader writes depth: Metal only accepts it with a depth attachment, so there is no other variant. */
+    private boolean depthOnly;
     /** Uniform slots that are input attachments read from tile memory: never bound as textures. */
     private final boolean[] tileInputs;
 
@@ -384,6 +386,7 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         long vertLib = 0L;
         long fragLib = 0L;
         String handSource = null;
+        boolean writesDepth = false;
         String vertEntry = "";
         String fragEntry = "";
         try {
@@ -434,6 +437,7 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                 } else {
                     fragLib = lib;
                     fragEntry = msl.entryPoint();
+                    writesDepth = msl.source().contains("[[depth(");
                 }
             }
             if (vertLib == 0L) {
@@ -448,8 +452,13 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                     LOGGER.warn("Ciderlight: held items will not shine, Metal rejected the patched {} shader: {}", info.name(), e.getMessage());
                 }
             }
-            // Build the variant the pipeline will most likely be used with now, the other on demand.
-            pipeline.stateFor(info.depthStencilState() != null);
+            // Build the variant the pipeline will most likely be used with now, the other on demand. A 26.4 pipeline
+            // is compiled for its subpass, so whether its encoder has depth comes from the pass layout; a shader that
+            // writes depth (OIT accumulate, with no depth test of its own) only exists with it.
+            MetalPassLayout layout = MetalPassLayout.of(info.subpass().renderPassLayout());
+            boolean layoutDepth = layout.encoderDepth(info.subpass().renderPassLayout(), info.subpass().index()) >= 0;
+            pipeline.depthOnly = writesDepth;
+            pipeline.stateFor(writesDepth || layoutDepth || info.depthStencilState() != null);
             pipeline.prebuildVariants();
             device.shaders().prebuildFor(pipeline);
             return pipeline;
@@ -571,7 +580,8 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
     }
 
     /** The state for a pass with or without depth, for the first-person hand pass with the metal shine where this pipeline has it. */
-    long stateFor(final boolean hasDepth, final boolean hand) {
+    long stateFor(final boolean requestedDepth, final boolean hand) {
+        boolean hasDepth = requestedDepth || this.depthOnly;
         boolean shine = hand && this.handFragmentLibrary != 0L;
         int variant = variant(hasDepth, shine);
         long state = this.states[variant];
@@ -599,6 +609,9 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                 continue;
             }
             for (boolean hasDepth : new boolean[]{true, false}) {
+                if (!hasDepth && this.depthOnly) {
+                    continue;
+                }
                 int variant = variant(hasDepth, hand);
                 if (this.states[variant] == 0L) {
                     this.variantBuilds[variant] = Prebuild.start(() -> this.createState(hasDepth, hand));
@@ -624,6 +637,12 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
     int @org.jspecify.annotations.Nullable [] skyUniforms() { return this.skyUniforms; }
 
     boolean isSunrise() { return this.name.equals("minecraft:pipeline/sunrise_sunset"); }
+
+    /**
+     * Vanilla 26.4's fade to fog colour below the horizon, which replaced the dark disc that 26.3 drew with the sky
+     * pipeline. Ciderlight's sky already covers below the horizon, as it did then.
+     */
+    boolean isSkyOccluder() { return this.name.equals("minecraft:pipeline/sky_occluder"); }
 
     /** Stride of the per-section instance data, or -1 when the layout is not the expected one. */
     int sectionStride() {

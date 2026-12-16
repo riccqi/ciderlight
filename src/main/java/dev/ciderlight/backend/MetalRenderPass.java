@@ -332,7 +332,7 @@ public class MetalRenderPass implements RenderPassBackend {
         this.trace("draw verts=" + vertexCount + " inst=" + instanceCount);
         this.flushBindings();
         if (this.pipeline != null) {
-            if (this.skyDrawn && this.pipeline.isSunrise() && MetalShaders.usesAtmosphere()) return;
+            if (this.skyDrawn && (this.pipeline.isSunrise() || this.pipeline.isSkyOccluder()) && MetalShaders.usesAtmosphere()) return;
             int[] sky = this.pipeline.skyUniforms();
             if (sky != null && MetalShaders.usesAtmosphere()) {
                 if (this.skyDrawn) return; // skip vanilla's later black underside disc
