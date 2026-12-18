@@ -883,7 +883,7 @@ public final class MetalShaders {
         }
         String name = pipelineName.substring("minecraft:pipeline/".length());
         return name.startsWith("entity_cutout") || name.startsWith("entity_solid") || name.equals("item_cutout")
-            || name.equals("entity_translucent") || name.equals("entity_translucent_cull") || name.equals("armor_cutout_no_cull")
+            || name.equals("entity_translucent") || name.equals("entity_translucent_cull") || name.startsWith("armor_cutout_no_cull")
             || name.equals("solid_block") || name.equals("cutout_block") || name.equals("translucent_block");
     }
 
