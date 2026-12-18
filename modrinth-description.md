@@ -1,5 +1,7 @@
 # Ciderlight
 
+**Source code on GitHub: [github.com/riccqi/ciderlight](https://github.com/riccqi/ciderlight)**
+
 **Minecraft, rendered natively on Apple Silicon.**
 
 Ciderlight adds an Apple Metal renderer to Minecraft 26.4.1 (26.3 is still supported too), next to the game's own OpenGL and Vulkan ones. On a Mac it runs the game at about double the frame rate of vanilla, and adds built-in shaders you can use without OptiFine or Iris.
