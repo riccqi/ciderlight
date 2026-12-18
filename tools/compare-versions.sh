@@ -102,10 +102,10 @@ the_end() {
   print -r -- $e
 }
 
-ALL=(base zoo zoo_night sunset thunder water glass fog foliage hand third break nether end plain_zoo plain_water plain_nether oit)
-# The default: terrain and shadows, entities and block entities, water, the Nether, shaders off against vanilla, and
-# improved transparency. The rest cover things these rarely miss alone (sky colours, weather, items in hand).
-CORE=(base zoo water nether plain_zoo oit)
+ALL=(base zoo zoo_night sunset thunder water glass fog foliage inventory hand third break nether end plain_zoo plain_water plain_nether oit)
+# The default: terrain and shadows, entities and block entities, water, the creative inventory's icons, the Nether, shaders off
+# against vanilla, and improved transparency. The rest cover things these rarely miss alone (sky colours, weather, items in hand).
+CORE=(base zoo water inventory nether plain_zoo oit)
 if (( ${+LIST} )); then print -l $ALL; exit 0; fi
 # Sets `args` (Gradle -P options) and `scene_opts` (lines to set in options.txt) for a scene.
 scene() {
@@ -120,6 +120,7 @@ scene() {
     glass) args=(-PbenchGlass=true) ;;
     fog) args=(-PbenchFog=true) ;;
     foliage) args=(-PbenchFoliage=true -PbenchTrees=true) ;;
+    inventory) args=("-PbenchThen=0.5:gamemode creative @s|1:give @s minecraft:torch 16" -PbenchInventory=functional_blocks) ;;
     hand) args=("-PbenchThen=0.5:gamemode creative @s" "-PbenchItem=minecraft:diamond_sword[minecraft:enchantment_glint_override=true]") ;;
     third) args=("-PbenchThen=0.5:gamemode creative @s" -PbenchThirdPerson=true -PbenchItem=minecraft:shield) ;;
     break) args=(-PbenchBreak=true) ;;

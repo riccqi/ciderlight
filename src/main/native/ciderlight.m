@@ -221,7 +221,8 @@ static NSString *const kUtilityShaders =
      "struct ClearOut { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n"
      "fragment ClearOut mc_clear_frag(VOut in [[stage_in]], constant float4 *v [[buffer(0)]]) {\n"
      "    ClearOut o; o.color = v[0]; o.depth = v[1].x; return o;\n"
-     "}\n";
+     "}\n"
+     "fragment float4 mc_clear_color_frag(constant float4 *v [[buffer(0)]]) { return v[0]; }\n";
 
 @interface MCContext : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
@@ -939,7 +940,8 @@ static id<MTLRenderPipelineState> mc_utility_pipeline(MCContext *ctx, int kind, 
     if (pso != nil) return pso;
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [ctx.utilityLibrary newFunctionWithName:@"mc_fullscreen_vert"];
-    pd.fragmentFunction = [ctx.utilityLibrary newFunctionWithName:kind == 0 ? @"mc_present_frag" : @"mc_clear_frag"];
+    pd.fragmentFunction = [ctx.utilityLibrary newFunctionWithName:kind == 0 ? @"mc_present_frag"
+        : depth == MTLPixelFormatInvalid ? @"mc_clear_color_frag" : @"mc_clear_frag"]; // writing depth needs a depth attachment
     pd.colorAttachments[0].pixelFormat = color;
     pd.depthAttachmentPixelFormat = depth;
     if (depth == MTLPixelFormatDepth32Float_Stencil8) pd.stencilAttachmentPixelFormat = depth;
@@ -1173,7 +1175,7 @@ EXPORT void mc_clear_stencil(void *framePtr, void *texPtr, int value) {
     }
 }
 
-// Clears a sub-rectangle of a color and depth texture pair by drawing a full-screen triangle under a scissor.
+// Clears a sub-rectangle of a color texture, a depth texture or a pair of them (NULL = none) by drawing a full-screen triangle under a scissor.
 EXPORT void mc_clear_region(void *framePtr, void *colorPtr, void *depthPtr, int mip, int x, int y, int w, int h,
                             float r, float g, float b, float a, float depth) {
     @autoreleasepool {
@@ -1182,23 +1184,30 @@ EXPORT void mc_clear_region(void *framePtr, void *colorPtr, void *depthPtr, int 
         id<MTLTexture> color = BORROW(id<MTLTexture>, colorPtr);
         id<MTLTexture> depthTex = BORROW(id<MTLTexture>, depthPtr);
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = color;
-        rp.colorAttachments[0].level = (NSUInteger)mip;
-        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        mc_set_depth_attachment(rp, depthTex, MTLLoadActionLoad, 0);
-        rp.depthAttachment.level = (NSUInteger)mip;
-        id<MTLRenderPipelineState> pso = mc_utility_pipeline(frame.ctx, 1, color.pixelFormat, depthTex.pixelFormat);
+        if (color != nil) {
+            rp.colorAttachments[0].texture = color;
+            rp.colorAttachments[0].level = (NSUInteger)mip;
+            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        }
+        if (depthTex != nil) {
+            mc_set_depth_attachment(rp, depthTex, MTLLoadActionLoad, 0);
+            rp.depthAttachment.level = (NSUInteger)mip;
+            rp.stencilAttachment.level = (NSUInteger)mip;
+        }
+        id<MTLTexture> target = color != nil ? color : depthTex;
+        id<MTLRenderPipelineState> pso = mc_utility_pipeline(frame.ctx, 1, color != nil ? color.pixelFormat : MTLPixelFormatInvalid,
+                                                                depthTex != nil ? depthTex.pixelFormat : MTLPixelFormatInvalid);
         mc_profile_pass(frame, rp, @"clear region");
         id<MTLRenderCommandEncoder> enc = [frame.commandBuffer renderCommandEncoderWithDescriptor:rp];
         if (pso != nil) {
-            NSUInteger tw = MAX(color.width >> mip, 1), th = MAX(color.height >> mip, 1);
+            NSUInteger tw = MAX(target.width >> mip, 1), th = MAX(target.height >> mip, 1);
             NSUInteger sx = MIN((NSUInteger)MAX(x, 0), tw), sy = MIN((NSUInteger)MAX(y, 0), th);
             MTLScissorRect sr = {sx, sy, MIN((NSUInteger)MAX(w, 0), tw - sx), MIN((NSUInteger)MAX(h, 0), th - sy)};
             if (sr.width > 0 && sr.height > 0) {
                 float values[8] = {r, g, b, a, depth, 0, 0, 0};
                 [enc setRenderPipelineState:pso];
-                [enc setDepthStencilState:frame.ctx.depthAlwaysWrite];
+                if (depthTex != nil) [enc setDepthStencilState:frame.ctx.depthAlwaysWrite];
                 [enc setScissorRect:sr];
                 [enc setFragmentBytes:values length:sizeof(values) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

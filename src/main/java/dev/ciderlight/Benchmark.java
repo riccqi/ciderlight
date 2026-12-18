@@ -296,6 +296,11 @@ public final class Benchmark {
         if (Boolean.getBoolean("ciderlight.benchThirdPerson") && ticksInWorld == SETTLE_TICKS + 30) {
             minecraft.options.setCameraType(net.minecraft.client.CameraType.THIRD_PERSON_BACK);
         }
+        // -Dciderlight.benchInventory=<tab id>: open the creative inventory on that tab. functional_blocks has both still
+        // and animated icons, which share the item atlas: each animated icon is cleared and redrawn in its own slot.
+        if (System.getProperty("ciderlight.benchInventory") != null && ticksInWorld == SETTLE_TICKS + 60) {
+            openCreativeTab(minecraft, System.getProperty("ciderlight.benchInventory"));
+        }
         // -Dciderlight.benchLightning=true: keep a lightning bolt standing a little ahead of the camera.
         if (Boolean.getBoolean("ciderlight.benchLightning") && ticksInWorld > SETTLE_TICKS + 20 && ticksInWorld % 4 == 0
             && minecraft.getSingleplayerServer() != null) {
@@ -419,6 +424,22 @@ public final class Benchmark {
                 "Ciderlight bench: limit={} reason={} screen={}", minecraft.getFramerateLimitTracker().getFramerateLimit(),
                 minecraft.getFramerateLimitTracker().getThrottleReason(), minecraft.gui.screen()
             );
+        }
+    }
+
+    private static void openCreativeTab(final Minecraft minecraft, final String tab) {
+        var screen = new net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen(
+            minecraft.player, minecraft.level.enabledFeatures(), false
+        );
+        minecraft.gui.setScreen(screen);
+        try {
+            var select = screen.getClass().getDeclaredMethod("selectTab", net.minecraft.world.item.CreativeModeTab.class);
+            select.setAccessible(true);
+            select.invoke(screen, net.minecraft.core.registries.BuiltInRegistries.CREATIVE_MODE_TAB.getValue(
+                net.minecraft.resources.Identifier.withDefaultNamespace(tab)
+            ));
+        } catch (ReflectiveOperationException e) {
+            LOGGER.error("Ciderlight bench: cannot open the creative tab {}", tab, e);
         }
     }
 

@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.buffers.TransientMemory;
 import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
@@ -279,6 +280,9 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
         if (MetalNative.GPU_PROFILE || HitchTrace.profiling()) {
             MetalNative.profileLabel(descriptor.label().get());
         }
+        if (isPartial(descriptor)) {
+            this.clearRenderArea(descriptor);
+        }
         long enc = this.beginSubpassEncoder(descriptor, plan, 0, width, height);
         boolean hand = MetalShaders.ENABLED && "Item in hand".equals(descriptor.label().get());
         this.currentRenderPass = new MetalRenderPass(
@@ -294,15 +298,62 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
         return this.currentRenderPass;
     }
 
+    /** Whether the pass is limited to a part of its attachments, such as one slot of the GUI's item atlas. */
+    private static boolean isPartial(final RenderPassDescriptor descriptor) {
+        return descriptor.renderArea() != null && !descriptor.renderArea().fillsTexture(descriptor.attachments().getFirst().textureView());
+    }
+
+    /**
+     * Clears the render area of a partial pass's attachments, ahead of the pass. Metal's load actions always cover the
+     * whole texture, while the pass's clear values must leave everything outside the render area alone. The stencil is
+     * not cleared: vanilla has no partial pass with one.
+     */
+    private void clearRenderArea(final RenderPassDescriptor descriptor) {
+        RenderPass.RenderArea area = descriptor.renderArea();
+        RenderPassDescriptor.Attachment depth = null;
+        for (RenderPassDescriptor.Attachment attachment : descriptor.attachments()) {
+            if (attachment.clearValue() != null && !attachment.textureView().texture().getFormat().hasColorAspect()) {
+                depth = attachment;
+            }
+        }
+        for (RenderPassDescriptor.Attachment color : descriptor.attachments()) {
+            if (color.clearValue() == null || !color.textureView().texture().getFormat().hasColorAspect()) {
+                continue;
+            }
+            // The depth goes along with the first color attachment of its mip level, to save a pass.
+            boolean both = depth != null && depth.textureView().baseMipLevel() == color.textureView().baseMipLevel();
+            this.clearRegion(color, both ? depth : null, area);
+            if (both) {
+                depth = null;
+            }
+        }
+        if (depth != null) {
+            this.clearRegion(null, depth, area);
+        }
+    }
+
+    private void clearRegion(
+        final RenderPassDescriptor.@Nullable Attachment color, final RenderPassDescriptor.@Nullable Attachment depth, final RenderPass.RenderArea area
+    ) {
+        Vector4fc c = color != null ? color.clearValue().color() : new org.joml.Vector4f();
+        MetalNative.clearRegion(
+            this.frame(), color != null ? handle(color.textureView().texture()) : 0L, depth != null ? handle(depth.textureView().texture()) : 0L,
+            (color != null ? color : depth).textureView().baseMipLevel(), area.x(), area.y(), area.width(), area.height(),
+            c.x(), c.y(), c.z(), c.w(), depth != null ? depth.clearValue().depth() : 0.0F
+        );
+    }
+
     /**
      * Opens the Metal encoder for one subpass of a pass: subpass 0 of a merged pass covers the whole pass. Load and
      * store actions follow the descriptor at the first and last subpass that uses each attachment; in between, a split
-     * pass keeps them in memory. A queued full-texture clear of a loaded attachment becomes its load action.
+     * pass keeps them in memory. A queued full-texture clear of a loaded attachment becomes its load action. A partial
+     * pass loads and stores everything, for what lies outside its render area (clearRenderArea has done its clears).
      */
     long beginSubpassEncoder(final RenderPassDescriptor descriptor, final MetalPassLayout plan, final int subpass, final int width, final int height) {
         int[] colorAttachments = plan.encoderColors(descriptor.layout(), subpass);
         int depthAttachment = plan.encoderDepth(descriptor.layout(), subpass);
         int[][] use = plan.merged ? null : plan.attachmentUse(descriptor.layout());
+        boolean partial = isPartial(descriptor);
         int count = colorAttachments.length;
         long[] colors = new long[count];
         int[] mips = new int[count];
@@ -328,17 +379,17 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
                     clearMask |= 1 << i;
                     System.arraycopy(this.pendingColor, 0, clears, i * 4, 4);
                 }
-                if (clear != null) {
+                if (clear != null && !partial) {
                     clearMask |= 1 << i;
                     clears[i * 4] = clear.color().x();
                     clears[i * 4 + 1] = clear.color().y();
                     clears[i * 4 + 2] = clear.color().z();
                     clears[i * 4 + 3] = clear.color().w();
-                } else if ((clearMask & (1 << i)) == 0 && !attachment.load()) {
+                } else if ((clearMask & (1 << i)) == 0 && !attachment.load() && !partial) {
                     discardMask |= 1 << i;
                 }
             }
-            if (lastUse && !attachment.store()) {
+            if (lastUse && !attachment.store() && !partial) {
                 storeDiscardMask |= 1 << i;
             }
         }
@@ -359,14 +410,14 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
                     depthFlags |= MetalNative.DEPTH_CLEAR;
                     clearDepthValue = this.pendingDepth;
                 }
-                if (attachment.clearValue() != null) {
+                if (attachment.clearValue() != null && !partial) {
                     depthFlags |= MetalNative.DEPTH_CLEAR;
                     clearDepthValue = attachment.clearValue().depth();
-                } else if ((depthFlags & MetalNative.DEPTH_CLEAR) == 0 && !attachment.load()) {
+                } else if ((depthFlags & MetalNative.DEPTH_CLEAR) == 0 && !attachment.load() && !partial) {
                     depthFlags |= MetalNative.DEPTH_DONT_LOAD;
                 }
             }
-            if (lastUse && !attachment.store()) {
+            if (lastUse && !attachment.store() && !partial) {
                 depthFlags |= MetalNative.DEPTH_DONT_STORE;
             }
         }
@@ -429,18 +480,6 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
     public void clearColorAndDepthTextures(final GpuTexture colorTexture, final Vector4fc clearColor, final GpuTexture depthTexture, final double clearDepth) {
         this.clearColorTexture(colorTexture, clearColor);
         this.clearDepthTexture(depthTexture, clearDepth);
-    }
-
-    /** 26.4 dropped the region clear from CommandEncoderBackend; nothing calls it now. */
-    public void clearColorAndDepthTextures(
-        final GpuTexture colorTexture, final Vector4fc clearColor, final GpuTexture depthTexture, final double clearDepth,
-        final int regionX, final int regionY, final int regionWidth, final int regionHeight, final int mipLevel
-    ) {
-        this.checkNotInPass("clear");
-        MetalNative.clearRegion(
-            this.frame(), handle(colorTexture), handle(depthTexture), mipLevel, regionX, regionY, regionWidth, regionHeight,
-            clearColor.x(), clearColor.y(), clearColor.z(), clearColor.w(), (float)clearDepth
-        );
     }
 
     @Override
