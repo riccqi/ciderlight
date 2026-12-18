@@ -8,16 +8,17 @@
 # Scenes named plain_* run with Ciderlight's shaders off and are also compared with vanilla's own renderer. Every game
 # log is scanned for shader rejections, exceptions and Metal validation errors.
 #
-#   tools/compare-versions.sh                       all scenes against main
+#   tools/compare-versions.sh                       the core scenes against main, and one benchmark round (~10 min)
+#   tools/compare-versions.sh --all --perf 3        every scene and 3 benchmark rounds (~35 min): for a big upgrade
 #   tools/compare-versions.sh --baseline v0.1.17    against a tag or any other ref
 #   tools/compare-versions.sh zoo water             only these scenes (list them with --list)
-#   tools/compare-versions.sh --perf 3              also benchmark: 3 alternating rounds of each build, and vanilla
+#   tools/compare-versions.sh --perf 0              no benchmark (--perf N: N alternating rounds of each build, and vanilla)
 #   tools/compare-versions.sh --validate            also run zoo and oit under Metal API validation (this checkout)
 #
 # The baseline is checked out with `git worktree` (kept between runs, in $CIDERLIGHT_BASELINE_DIR or a temporary
 # folder) and must still run its own Minecraft version: a release build of the old version. Results land in
 # build/compare/ (report.txt, <scene>-<build>.png, <scene>-cmp.png, logs). Each scene opens a game window for about
-# 40 seconds; all of them take about 25 minutes. Leave the machine alone meanwhile: other apps drawing compete for the
+# 40 seconds. Leave the machine alone meanwhile: other apps drawing compete for the
 # GPU. Benchmark numbers depend on the display the window opens on (vanilla's Vulkan renderer is held to the built-in
 # 120 Hz panel, not to an external one), so only compare numbers from the same run.
 set -u
@@ -25,7 +26,7 @@ setopt null_glob
 
 ROOT=${0:A:h:h}
 BASELINE=main
-PERF=0
+PERF=1
 VALIDATE=0
 THRESHOLD=2.0
 OUT=$ROOT/build/compare
@@ -40,7 +41,8 @@ while (( $# )); do
     --validate) VALIDATE=1; shift ;;
     --threshold) THRESHOLD=$2; shift 2 ;;
     --list) LIST=1; shift ;;
-    -h|--help) sed -n '2,22p' $0 | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --all) EVERY=1; shift ;;
+    -h|--help) sed -n '2,/^set -u/p' $0 | grep '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) picked+=$1; shift ;;
   esac
@@ -101,6 +103,9 @@ the_end() {
 }
 
 ALL=(base zoo zoo_night sunset thunder water glass fog foliage hand third break nether end plain_zoo plain_water plain_nether oit)
+# The default: terrain and shadows, entities and block entities, water, the Nether, shaders off against vanilla, and
+# improved transparency. The rest cover things these rarely miss alone (sky colours, weather, items in hand).
+CORE=(base zoo water nether plain_zoo oit)
 if (( ${+LIST} )); then print -l $ALL; exit 0; fi
 # Sets `args` (Gradle -P options) and `scene_opts` (lines to set in options.txt) for a scene.
 scene() {
@@ -137,6 +142,7 @@ REPORT=$OUT/report.txt
 log() { print -r -- "$*" | tee -a $REPORT; }
 
 if [[ ! -d $BASE_DIR/.git && ! -f $BASE_DIR/.git ]]; then
+  git -C $ROOT worktree prune # forget a baseline whose temporary folder was cleaned up
   git -C $ROOT worktree add --detach $BASE_DIR $BASELINE >/dev/null 2>&1 || { echo "cannot check out $BASELINE at $BASE_DIR" >&2; exit 1; }
 else
   git -C $BASE_DIR checkout --detach -q $BASELINE || exit 1
@@ -185,7 +191,8 @@ compare() { # name a b
 
 log ""
 log "scenes (mean absolute difference over $THRESHOLD/255 is flagged; animation alone stays under it in most scenes):"
-for s in ${picked:-$ALL}; do
+if (( $#picked )); then run=($picked); elif (( ${+EVERY} )); then run=($ALL); else run=($CORE); fi
+for s in $run; do
   scene $s
   shot=()
   for b in baseline current vanilla; do
