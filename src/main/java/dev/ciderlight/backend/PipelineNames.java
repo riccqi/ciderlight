@@ -16,6 +16,7 @@ public final class PipelineNames {
     private static final Map<String, String> RENAMED = Map.ofEntries(
         Map.entry("entity_eyes", "eyes"),
         Map.entry("entity_armor_cutout_no_cull", "armor_cutout_no_cull"),
+        Map.entry("entity_armor_cutout_no_cull_glint", "armor_cutout_no_cull_glint"),
         Map.entry("block_solid", "solid_block"),
         Map.entry("block_cutout", "cutout_block"),
         Map.entry("block_translucent", "translucent_block"),

@@ -21,6 +21,7 @@ public final class PipelineNamesChecks {
 
         expect(p + "entity_eyes", p + "eyes");
         expect(p + "entity_armor_cutout_no_cull", p + "armor_cutout_no_cull");
+        expect(p + "entity_armor_cutout_no_cull_glint", p + "armor_cutout_no_cull_glint");
         expect(p + "block_solid", p + "solid_block");
         expect(p + "block_cutout", p + "cutout_block");
         expect(p + "block_translucent", p + "translucent_block");
