@@ -1,6 +1,6 @@
 # Ciderlight
 
-A Fabric (and NeoForge, beta) mod for Minecraft Java **26.3** that adds a native **Apple Metal** rendering backend and a
+A Fabric (and NeoForge, beta) mod for Minecraft Java **26.4.1** that adds a native **Apple Metal** rendering backend and a
 built-in, Metal-native shader pipeline.
 
 Download from [CurseForge](https://www.curseforge.com/minecraft/mc-mods/ciderlight).
@@ -63,13 +63,12 @@ option out.
 
 ## Installing
 
-1. Install Fabric Loader for Minecraft 26.3 (https://fabricmc.net/use/installer/).
+1. Install Fabric Loader for Minecraft 26.4.1 (https://fabricmc.net/use/installer/).
 2. Download the latest Ciderlight JAR from [Releases](https://github.com/riccqi/ciderlight/releases) and copy it into `~/Library/Application Support/minecraft/mods/`.
 3. Launch the Fabric profile. Ciderlight is client-side only, so it works on any server.
 
-For NeoForge (beta), install NeoForge for 26.3 instead and use the `ciderlight-neoforge-<version>.jar`. Optionally add
-`--enable-native-access=ciderlight` to the JVM arguments to silence Java's native-access warning, and leave NeoForge's
-version check on: with it off, NeoForge 26.3's title screen crashes.
+For NeoForge (beta), install NeoForge for 26.4.1 instead and use the `ciderlight-neoforge-<version>.jar`. Optionally add
+`--enable-native-access=ciderlight` to the JVM arguments to silence Java's native-access warning.
 
 Don't install Sodium, Iris or Sodium Extra alongside it: Fabric won't launch with them (see [Known limitations](#known-limitations)).
 
