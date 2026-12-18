@@ -16,7 +16,6 @@
     "RenderTargetAccessor",
     "VideoSettingsScreenMixin",
     "OptionsMixin",
-    "RenderPipelinesMixin",
     "BackupConfirmScreenAccessor",
     "SDLEventHandlerMixin",
     "MinecraftServerMixin",

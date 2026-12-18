@@ -45,7 +45,7 @@ java {
 
 // Exercise binding-cache invalidation and compare cached encoder state against uncached state.
 tasks.register('compileBindingChecks', JavaCompile) {
-	source 'src/main/java/dev/ciderlight/backend/MetalBindingCache.java', 'tests/java'
+	source 'src/main/java/dev/ciderlight/backend/MetalBindingCache.java', 'tests/java/dev/ciderlight/backend/MetalBindingCacheChecks.java'
 	classpath = files()
 	destinationDirectory = layout.buildDirectory.dir('binding-checks')
 }
@@ -56,6 +56,20 @@ tasks.register('checkBackendBindings', JavaExec) {
 	javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) }
 }
 tasks.named('check') { dependsOn 'checkBackendBindings' }
+
+// Pin the 26.4 pipeline names Ciderlight replaces: an unmapped name silently falls back to vanilla's shader.
+tasks.register('compilePipelineNameChecks', JavaCompile) {
+	source 'src/main/java/dev/ciderlight/backend/PipelineNames.java', 'tests/java/dev/ciderlight/backend/PipelineNamesChecks.java'
+	classpath = files()
+	destinationDirectory = layout.buildDirectory.dir('pipeline-name-checks')
+}
+tasks.register('checkPipelineNames', JavaExec) {
+	dependsOn 'compilePipelineNameChecks'
+	classpath = files(layout.buildDirectory.dir('pipeline-name-checks'))
+	mainClass = 'dev.ciderlight.backend.PipelineNamesChecks'
+	javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) }
+}
+tasks.named('check') { dependsOn 'checkPipelineNames' }
 
 tasks.register('compileShadowCasterChecks', JavaCompile) {
 	dependsOn 'classes'

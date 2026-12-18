@@ -2,7 +2,7 @@
 
 **Minecraft, rendered natively on Apple Silicon.**
 
-Ciderlight adds an Apple Metal renderer to Minecraft 26.3, next to the game's own OpenGL and Vulkan ones. On a Mac it runs the game at about double the frame rate of vanilla, and adds built-in shaders you can use without OptiFine or Iris.
+Ciderlight adds an Apple Metal renderer to Minecraft 26.4.1, next to the game's own OpenGL and Vulkan ones. On a Mac it runs the game at about double the frame rate of vanilla, and adds built-in shaders you can use without OptiFine or Iris.
 
 > **Requires an Apple Silicon Mac (M1 or newer) on macOS 14 or later.**
 > On any other computer, Ciderlight switches itself off and the game runs normally.
@@ -45,15 +45,15 @@ Below it you can turn **Shadows**, **Waving Plants**, **Water Reflections**, **W
 
 ### Modrinth App or Prism Launcher (easiest)
 
-1. Create a new instance for **Minecraft 26.3** with **Fabric** as the loader.
+1. Create a new instance for **Minecraft 26.4.1** with **Fabric** as the loader.
 2. Add Ciderlight to that instance (search for it, or drag the `.jar` into the instance's Mods tab).
 3. Play.
 
 ### Official Minecraft Launcher
 
-1. Install Fabric Loader for 26.3 from [fabricmc.net/use](https://fabricmc.net/use/). The installer needs Java.
+1. Install Fabric Loader for 26.4.1 from [fabricmc.net/use](https://fabricmc.net/use/). The installer needs Java.
 2. Put the Ciderlight `.jar` in `~/Library/Application Support/minecraft/mods/`. In Finder, press ⌘⇧G and paste that path.
-3. Pick the Fabric 26.3 profile in the launcher and play.
+3. Pick the Fabric 26.4.1 profile in the launcher and play.
 
 Ciderlight doesn't need Fabric API. It is client-side only, so it works on any server.
 
@@ -61,7 +61,7 @@ Ciderlight doesn't need Fabric API. It is client-side only, so it works on any s
 
 ### NeoForge (beta)
 
-NeoForge for 26.3 is still a beta, and so is Ciderlight's NeoForge version. Make the instance with **NeoForge** as the loader and pick the NeoForge file (`ciderlight-neoforge-…`). Optionally add `--enable-native-access=ciderlight` to the JVM arguments to silence a Java warning, and keep NeoForge's update check on: with it off, NeoForge 26.3's title screen crashes.
+NeoForge for 26.4.1 is still a beta, and so is Ciderlight's NeoForge version. Make the instance with **NeoForge** as the loader and pick the NeoForge file (`ciderlight-neoforge-…`). Optionally add `--enable-native-access=ciderlight` to the JVM arguments to silence a Java warning.
 
 ## Good to know
 

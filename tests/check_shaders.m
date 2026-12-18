@@ -12,7 +12,7 @@ static NSString *source(NSString *name) {
     NSString *path = [@"src/main/resources/assets/ciderlight/shaders" stringByAppendingPathComponent:name];
     NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     require(s != nil, [@"Cannot read " stringByAppendingString:path]);
-    for (NSString *header in @[@"frame.metal", @"shadow.metal", @"water.metal", @"reflection.metal", @"water_surface.metal", @"atmosphere.metal", @"foliage.metal", @"ao.metal"]) {
+    for (NSString *header in @[@"frame.metal", @"shadow.metal", @"water.metal", @"reflection.metal", @"water_surface.metal", @"atmosphere.metal", @"terrain_vertex.metal", @"foliage.metal", @"ao.metal"]) {
         NSString *include = [NSString stringWithFormat:@"#include \"%@\"", header];
         if ([s containsString:include]) s = [s stringByReplacingOccurrencesOfString:include withString:source(header)];
     }
@@ -34,6 +34,87 @@ static id<MTLTexture> texture(id<MTLDevice> device, MTLPixelFormat format, NSUIn
     d.storageMode = MTLStorageModeShared;
     d.usage = MTLTextureUsageShaderRead;
     return [device newTextureWithDescriptor:d];
+}
+
+// Minecraft 26.4 terrain faces: 32-byte face records and 128-byte baked quads (TerrainRenderPipelineVariant), in
+// RGBA32_UINT texels.
+static NSString *const TERRAIN_LAYOUT = @"#define MC_FACE_TEXELS 2\n#define MC_BAKED_FACE_TEXELS 8\n#define MC_BAKED_CORNER_TEXELS 2\n";
+
+static uint32_t floatBits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static uint32_t packPositionChannel(float f) { return ((uint32_t)lroundf(f * 15.0f) + 7) & 0xFF; }
+
+// Packs two faces exactly as SectionBufferBuilder.addQuad and writeBakedQuad do (face 0 uses baked quad 1, face 1
+// baked quad 0, so the quad index is exercised) and checks terrain_vertex.metal decodes every corner of both.
+static void checkTerrainDecode(id<MTLDevice> device) {
+    enum { faces = 2, quads = 2, texels = 4 + quads * 8 };
+    uint8_t bytes[texels * 16];
+    memset(bytes, 0xAB, sizeof(bytes)); // the builder never writes byte 4 of a face: decoding must not depend on it
+    const float offsets[faces][3] = {{3.0f / 15, -7.0f / 15, 10.0f / 15}, {-2.0f / 15, 1.0f / 15, 0}};
+    const uint32_t argb[faces] = {0xFF336699u, 0x80FF0010u};
+    const uint8_t shade[faces][4] = {{255, 204, 153, 51}, {128, 128, 128, 128}};
+    const uint16_t light[faces][4] = {{0x00F0, 0xF000, 0x7080, 0x0010}, {0x50A0, 0x50A0, 0x50A0, 0x50A0}}; // RG8: block, sky
+    const uint32_t bakedIndex[faces] = {1, 0};
+    float corners[quads][4][5]; // x, y, z, u, v
+    for (int q = 0; q < quads; q++) for (int c = 0; c < 4; c++) {
+        corners[q][c][0] = (c & 1) + q * 0.25f; corners[q][c][1] = (c >> 1) * 0.875f; corners[q][c][2] = 0.5f - q * 0.125f;
+        corners[q][c][3] = 0.1f * c + q * 0.01f; corners[q][c][4] = 0.2f + 0.05f * c - q * 0.02f;
+    }
+    for (int f = 0; f < faces; f++) {
+        uint8_t *p = bytes + f * 32;
+        uint32_t position = packPositionChannel(offsets[f][2]) << 16 | packPositionChannel(offsets[f][1]) << 8 | packPositionChannel(offsets[f][0]);
+        memcpy(p, &position, 4);
+        uint32_t a = argb[f] >> 24, r = (argb[f] >> 16) & 0xFF, g = (argb[f] >> 8) & 0xFF, b = argb[f] & 0xFF;
+        uint32_t abgr = a << 24 | b << 16 | g << 8 | r;
+        memcpy(p + 5, &abgr, 4);
+        uint32_t brightness = shade[f][0] | shade[f][1] << 8 | shade[f][2] << 16 | (uint32_t)shade[f][3] << 24;
+        memcpy(p + 8, &brightness, 4);
+        uint64_t lights = 0;
+        for (int c = 0; c < 4; c++) lights |= (uint64_t)light[f][c] << (16 * c);
+        memcpy(p + 12, &lights, 8);
+        memcpy(p + 20, &bakedIndex[f], 4);
+    }
+    for (int q = 0; q < quads; q++) for (int c = 0; c < 4; c++) {
+        uint8_t *p = bytes + 4 * 16 + q * 128 + c * 32;
+        for (int k = 0; k < 3; k++) { uint32_t u = floatBits(corners[q][c][k]); memcpy(p + 4 * k, &u, 4); }
+        uint64_t uv = (uint64_t)floatBits(corners[q][c][4]) << 32 | floatBits(corners[q][c][3]); // BakedQuad.packedUV
+        memcpy(p + 12, &uv, 8);
+    }
+    id<MTLBuffer> data = [device newBufferWithBytes:bytes length:sizeof(bytes) options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:texels
+                                                                         resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> view = [data newTextureWithDescriptor:d offset:0 bytesPerRow:sizeof(bytes)];
+    NSString *checks = [NSString stringWithContentsOfFile:@"tests/terrain_vertex_checks.metal" encoding:NSUTF8StringEncoding error:NULL];
+    NSString *src = [[[@"#include <metal_stdlib>\nusing namespace metal;\n" stringByAppendingString:TERRAIN_LAYOUT]
+        stringByAppendingString:source(@"terrain_vertex.metal")] stringByAppendingString:checks];
+    id<MTLLibrary> lib = compile(device, src);
+    NSError *error = nil;
+    id<MTLComputePipelineState> state = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"terrain_vertex_checks"] error:&error];
+    require(state != nil, error.description);
+    id<MTLBuffer> output = [device newBufferWithLength:faces * 4 * 16 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:state];
+    [enc setTexture:view atIndex:0];
+    [enc setBuffer:output offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(faces * 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(faces * 4, 1, 1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    require(cb.status == MTLCommandBufferStatusCompleted, cb.error.description);
+    const float *o = output.contents;
+    for (int f = 0; f < faces; f++) for (int c = 0; c < 4; c++) {
+        const float *v = o + (f * 4 + c) * 16;
+        const float *corner = corners[bakedIndex[f]][c], *opposite = corners[bakedIndex[f]][c ^ 2];
+        float s = shade[f][c] / 255.0f;
+        float expected[16] = {
+            offsets[f][0] + corner[0], offsets[f][1] + corner[1], offsets[f][2] + corner[2],
+            ((argb[f] >> 16) & 0xFF) / 255.0f * s, ((argb[f] >> 8) & 0xFF) / 255.0f * s, (argb[f] & 0xFF) / 255.0f * s, 1,
+            corner[3], corner[4], light[f][c] & 0xFF, light[f][c] >> 8,
+            offsets[f][1] + opposite[1], opposite[3], opposite[4], 0.5f, -32
+        };
+        for (int i = 0; i < 16; i++) {
+            require(fabsf(v[i] - expected[i]) < 1e-5f,
+                [NSString stringWithFormat:@"Terrain decode: face %d corner %d value %d is %f, expected %f", f, c, i, v[i], expected[i]]);
+        }
+    }
 }
 
 static void checkBobRays(id<MTLDevice> device, id<MTLLibrary> lib) {
@@ -169,12 +250,12 @@ static void checkWater(id<MTLDevice> device, id<MTLLibrary> lib) {
 int main(void) { @autoreleasepool {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     require(device != nil, @"No Metal device available");
-    NSString *terrain = [@"#define IDX_GLOBALS 0\n#define IDX_PROJECTION 1\n#define IDX_TERRAIN 2\n#define IDX_FOG 3\n#define IDX_LIGHTMAP 4\n#define IDX_ATLAS 5\n" stringByAppendingString:source(@"terrain.metal")];
+    NSString *terrain = [[@"#define IDX_GLOBALS 0\n#define IDX_PROJECTION 1\n#define IDX_TERRAIN 2\n#define IDX_FOG 3\n#define IDX_LIGHTMAP 4\n#define IDX_ATLAS 5\n#define IDX_TERRAIN_VERTICES 6\n" stringByAppendingString:TERRAIN_LAYOUT] stringByAppendingString:source(@"terrain.metal")];
     compile(device, terrain);
     compile(device, [@"#define ALPHA_CUTOUT 0.5\n" stringByAppendingString:terrain]);
     compile(device, [@"#define MC_REFLECT\n" stringByAppendingString:terrain]);
     compile(device, [@"#define ALPHA_CUTOUT 0.1\n#define MC_REFLECT 1\n" stringByAppendingString:terrain]); // production translucent
-    NSString *waving = [@"#define MC_VERTEX_STRIDE 28\n#define MC_UV_OFFSET 16\n#define MC_POS_OFFSET 0\n" stringByAppendingString:terrain];
+    NSString *waving = [@"#define MC_WAVING 1\n" stringByAppendingString:terrain];
     compile(device, waving);
     compile(device, [@"#define ALPHA_CUTOUT 0.5\n" stringByAppendingString:waving]);
     compile(device, [@"#define MC_REFLECT\n" stringByAppendingString:waving]);
@@ -252,6 +333,7 @@ int main(void) { @autoreleasepool {
     checkReflections(device, @"");
     checkReflections(device, @"#define MC_QUALITY_LOW 1\n");
     checkWaterSurface(device);
-    puts("All 11 Metal shader variants compile (5 with waving foliage); 32 lighting checks and 96 view-bob ray cases pass.");
+    checkTerrainDecode(device);
+    puts("All 11 Metal shader variants compile (5 with waving foliage); 32 lighting checks, 96 view-bob ray cases and 8 terrain decode cases pass.");
     return 0;
 } }

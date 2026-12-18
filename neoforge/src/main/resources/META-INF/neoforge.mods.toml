@@ -17,14 +17,14 @@ config = "ciderlight.mixins.json"
 [[dependencies.ciderlight]]
 modId = "neoforge"
 type = "required"
-versionRange = "[26.3.0.56-beta,)"
+versionRange = "[26.4.1.0-beta,)"
 ordering = "NONE"
 side = "CLIENT"
 
 [[dependencies.ciderlight]]
 modId = "minecraft"
 type = "required"
-versionRange = "[26.3,26.4)"
+versionRange = "[26.4.1,26.5)"
 ordering = "NONE"
 side = "CLIENT"
 

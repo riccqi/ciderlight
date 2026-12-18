@@ -55,6 +55,7 @@ struct Fog {
 #include "reflection.metal"
 #include "water_surface.metal"
 #endif
+#include "terrain_vertex.metal"
 #include "foliage.metal"
 
 // Materials of special block sprites, from the sprite map (MetalShaders.updateSpriteMap).
@@ -86,15 +87,6 @@ static float flame_emission(const device uchar *spriteMap, float2 uv, float3 tex
 }
 #endif
 
-struct VertexIn {
-    float3 Position [[attribute(0)]];
-    float4 Color [[attribute(1)]];
-    float2 UV0 [[attribute(2)]];
-    int2 UV2 [[attribute(3)]];
-    int3 ChunkPosition [[attribute(4)]];
-    float ChunkVisibility [[attribute(5)]];
-};
-
 struct VertexOut {
     float4 position [[position]];
     float sphericalDistance;
@@ -111,34 +103,33 @@ static float3 camera_relative(VertexIn in, constant Globals &g) {
 }
 
 // Camera-relative position including the wind sway of leaves and plants (identical in the main and shadow passes).
-static float3 swayed_position(VertexIn in, constant Globals &g, constant FrameData &frame, uint vertexId, uint baseVertex,
-                              const device uchar *raw, const device uchar *foliage) {
+static float3 swayed_position(VertexIn in, constant Globals &g, constant FrameData &frame, TerrainVertices vertices,
+                              const device uchar *foliage) {
     float3 pos = camera_relative(in, g);
-    return pos + foliage_offset(in.ChunkPosition, in.Position, length(pos), in.UV0, float(in.UV2.y), vertexId, baseVertex, raw,
-                                foliage, frame);
+    return pos + foliage_offset(in, length(pos), vertices, foliage, frame);
 }
 
-vertex VertexOut terrain_vertex(VertexIn in [[stage_in]],
+vertex VertexOut terrain_vertex(SectionIn section [[stage_in]],
                                 constant Globals &globals [[buffer(IDX_GLOBALS)]],
                                 constant Projection &proj [[buffer(IDX_PROJECTION)]],
                                 constant TerrainUniform &terrain [[buffer(IDX_TERRAIN)]],
                                 constant FrameData &frame [[buffer(IDX_FRAME)]],
-                                const device uchar *rawVertices [[buffer(IDX_RAW_VERTICES)]],
+                                TerrainVertices vertices [[texture(IDX_TERRAIN_VERTICES)]],
                                 const device uchar *foliage [[buffer(IDX_FOLIAGE)]],
-                                uint vertexId [[vertex_id]],
-                                uint baseVertex [[base_vertex]]) {
+                                uint vertexId [[vertex_id]]) {
+    VertexIn in = decode_vertex(section, vertices, vertexId);
     VertexOut out;
-    float3 pos = swayed_position(in, globals, frame, vertexId, baseVertex, rawVertices, foliage);
+    float3 pos = swayed_position(in, globals, frame, vertices, foliage);
     out.position = proj.ProjMat * terrain.ModelViewMat * float4(pos, 1.0);
     out.position.y = -out.position.y; // match the backend's GL-style render target layout
     out.sphericalDistance = length(pos);
     out.cylindricalDistance = max(length(pos.xz), abs(pos.y));
     out.color = in.Color;
-#if defined(MC_WAVING_DEBUG) && defined(MC_VERTEX_STRIDE)
-    out.color.rgb = foliage_debug_color(in.UV0, vertexId, baseVertex, rawVertices, foliage);
+#if defined(MC_WAVING_DEBUG) && defined(MC_WAVING)
+    out.color.rgb = foliage_debug_color(in, vertices, foliage);
 #endif
     out.uv0 = in.UV0;
-    out.light = float2(in.UV2);
+    out.light = in.UV2;
     float dist = length(pos);
     out.chunkVisibility = mix(1.0, in.ChunkVisibility, clamp((dist - 16.0) / 16.0, 0.0, 1.0));
     out.worldPos = pos;
@@ -603,15 +594,15 @@ struct ShadowOut {
     float3 color;      // vertex colour (biome tint)
 };
 
-vertex ShadowOut shadow_vertex(VertexIn in [[stage_in]],
+vertex ShadowOut shadow_vertex(SectionIn section [[stage_in]],
                                constant Globals &globals [[buffer(IDX_GLOBALS)]],
                                constant FrameData &frame [[buffer(IDX_FRAME)]],
-                               const device uchar *rawVertices [[buffer(IDX_RAW_VERTICES)]],
+                               TerrainVertices vertices [[texture(IDX_TERRAIN_VERTICES)]],
                                const device uchar *foliage [[buffer(IDX_FOLIAGE)]],
-                               uint vertexId [[vertex_id]],
-                               uint baseVertex [[base_vertex]]) {
+                               uint vertexId [[vertex_id]]) {
+    VertexIn in = decode_vertex(section, vertices, vertexId);
     ShadowOut out;
-    float3 pos = swayed_position(in, globals, frame, vertexId, baseVertex, rawVertices, foliage) + frame.camToAnchor.xyz;
+    float3 pos = swayed_position(in, globals, frame, vertices, foliage) + frame.camToAnchor.xyz;
     out.position = frame.shadowMat * float4(pos, 1.0);
     out.mapUV = float2(out.position.x * 0.5 + 0.5, 0.5 - out.position.y * 0.5);
     out.uv0 = in.UV0;

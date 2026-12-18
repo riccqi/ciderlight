@@ -13,7 +13,8 @@ import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
-import com.mojang.renderpearl.backend.api.SpvModule;
+import com.mojang.renderpearl.api.pipeline.SpvModule;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.util.ShaderCompileException;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.util.List;
@@ -23,6 +24,8 @@ import org.slf4j.Logger;
 public final class MetalRenderPipeline implements BackendRenderPipeline, Destroyable {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final int DEPTH_FORMAT = MetalConst.format(GpuFormat.D32_FLOAT);
+    /** Stencil tests are not implemented (vanilla never sets one): said once, not per pipeline. */
+    private static final java.util.concurrent.atomic.AtomicBoolean STENCIL_WARNED = new java.util.concurrent.atomic.AtomicBoolean();
 
     private final MetalDevice device;
     private final String name;
@@ -32,8 +35,11 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
     private final long fragmentLibrary;
     private final String fragmentEntry;
     private final int[] baseDescriptor;
-    private final List<BindGroupLayout.UniformDescription> uniforms;
+    private final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms;
     private final int[] uniformStages;
+    /** Metal slot each uniform is bound at: its own index unless {@link #remapUniforms} moved it. */
+    private int[] uniformSlots;
+    private int bindingCount;
     private final int pushConstantStages;
     private final long depthState;
     private final boolean cull;
@@ -61,9 +67,15 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
     /** Fragment library with the metal shine for items held in first person (0: this pipeline has none). */
     private long handFragmentLibrary;
     private boolean closed;
+    /** The depth format of the render pass layout this pipeline was compiled for (D32 when the layout has none). */
+    private final int depthFormat;
+    /** The fragment shader writes depth: Metal only accepts it with a depth attachment, so there is no other variant. */
+    private boolean depthOnly;
+    /** Uniform slots that are input attachments read from tile memory: never bound as textures. */
+    private final boolean[] tileInputs;
 
     private MetalRenderPipeline(
-        final MetalDevice device, final BackendRenderPipeline.CreateInfo info, final long vertexLibrary, final String vertexEntry,
+        final MetalDevice device, final CompiledRenderPipeline.CreateInfo info, final long vertexLibrary, final String vertexEntry,
         final long fragmentLibrary, final String fragmentEntry, final int[] uniformStages, final int pushConstantStages
     ) {
         this.device = device;
@@ -74,7 +86,28 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         this.fragmentLibrary = fragmentLibrary;
         this.fragmentEntry = fragmentEntry;
         this.uniforms = info.uniforms();
+        MetalPassLayout passLayout = MetalPassLayout.of(info.subpass().renderPassLayout());
+        this.depthFormat = passLayout.depthAttachment >= 0
+            ? MetalConst.format(info.subpass().renderPassLayout().attachmentFormats().get(passLayout.depthAttachment)) : DEPTH_FORMAT;
+        this.tileInputs = new boolean[info.uniforms().size()];
+        if (passLayout.merged) {
+            for (CompiledRenderPipeline.CreateInfo.Uniform uniform : info.uniforms()) {
+                if (uniform.inputAttachmentIndex() >= 0 && uniform.binding() < this.tileInputs.length) {
+                    this.tileInputs[uniform.binding()] = true;
+                }
+            }
+        }
+        if (info.depthStencilState() != null && info.depthStencilState().stencilTest() != null) {
+            if (STENCIL_WARNED.compareAndSet(false, true)) {
+                LOGGER.warn("Ciderlight: pipeline {} sets a stencil test, which the Metal backend ignores", info.name());
+            }
+        }
         this.uniformStages = uniformStages;
+        this.uniformSlots = new int[uniformStages.length];
+        for (int i = 0; i < this.uniformSlots.length; i++) {
+            this.uniformSlots[i] = i;
+        }
+        this.bindingCount = uniformStages.length;
         this.pushConstantStages = pushConstantStages;
         this.baseDescriptor = describe(
             info, MetalShaders.terrainKind(info.name()) == MetalShaders.KIND_TRANSLUCENT ? ALPHA_FROM_SHADER : isOpaqueCloud(info.name()) ? ALPHA_ZERO : ALPHA_VANILLA
@@ -95,14 +128,14 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         int sectionStride = -1;
         int sectionPosOffset = -1;
         if (this.terrainKind != MetalShaders.KIND_NONE) {
-            for (BackendRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
-                if (vb.bufferSlot() == 1 && vb.stepRate() == 1) {
+            for (CompiledRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
+                if (vb.bufferSlot() == MetalShaders.SECTION_SLOT && vb.stepRate() == 1) {
                     sectionStride = vb.stride();
                 }
             }
-            for (BackendRenderPipeline.CreateInfo.AttribBinding attrib : info.attribBindings()) {
-                // ChunkPosition (terrain.metal, attribute 4): three 32-bit ints.
-                if (attrib.location() == 4 && attrib.bufferSlot() == 1 && attrib.format() == GpuFormat.RGB32_SINT) {
+            for (CompiledRenderPipeline.CreateInfo.AttribBinding attrib : info.attribBindings()) {
+                // ChunkPosition (terrain_vertex.metal, attribute 0 of the per-section instance data): three 32-bit ints.
+                if (attrib.location() == 0 && attrib.bufferSlot() == MetalShaders.SECTION_SLOT && attrib.format() == GpuFormat.RGB32_SINT) {
                     sectionPosOffset = attrib.offset();
                 }
             }
@@ -310,7 +343,8 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         }
     }
 
-    public static MetalRenderPipeline compile(final MetalDevice device, final BackendRenderPipeline.CreateInfo info) {
+    public static MetalRenderPipeline compile(final MetalDevice device, final CompiledRenderPipeline.CreateInfo createInfo) {
+        CompiledRenderPipeline.CreateInfo info = withLegacyName(createInfo);
         int uniformCount = info.uniforms().size();
         if (uniformCount > MetalShaderCompiler.PUSH_CONSTANT_BUFFER) {
             throw new IllegalStateException("Pipeline " + info.name() + " has more uniforms than the Metal backend supports");
@@ -320,9 +354,16 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         int kind = MetalShaders.terrainKind(info.name());
         if (kind != MetalShaders.KIND_NONE) {
             // Ciderlight shader replacement: one library holds both entry points.
-            long lib = device.shaders().compileTerrainLibrary(info.uniforms(), kind, MetalShaders.vertexLayoutDefines(info));
-            java.util.Arrays.fill(uniformStages, MetalConst.STAGE_VERTEX | MetalConst.STAGE_FRAGMENT);
+            long lib = device.shaders().compileTerrainLibrary(info.uniforms(), kind, MetalShaders.vertexLayoutDefines(info, kind));
+            // Only the uniforms the Ciderlight shader reads are bound, at fixed slots (MetalShaders.TERRAIN_SLOTS); the
+            // face data in the vertex stage only. Others (the water mask, improved fog's samplers) stay unbound.
+            int[] vanilla = MetalShaders.indicesFor(info.uniforms());
+            int both = MetalConst.STAGE_VERTEX | MetalConst.STAGE_FRAGMENT;
+            for (int k = 0; k < vanilla.length; k++) {
+                uniformStages[vanilla[k]] = k == vanilla.length - 1 ? MetalConst.STAGE_VERTEX : both;
+            }
             MetalRenderPipeline pipeline = new MetalRenderPipeline(device, info, lib, "terrain_vertex", lib, "terrain_fragment", uniformStages, 0);
+            pipeline.remapUniforms(vanilla, MetalShaders.TERRAIN_SLOTS);
             pipeline.stateFor(true);
             pipeline.prebuildVariants();
             device.shaders().prebuildFor(pipeline);
@@ -345,11 +386,15 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         long vertLib = 0L;
         long fragLib = 0L;
         String handSource = null;
+        boolean writesDepth = false;
         String vertEntry = "";
         String fragEntry = "";
         try {
-            for (BackendRenderPipeline.CreateInfo.Shader shader : info.shaders()) {
-                SpvModule module = shader.module();
+            MetalPassLayout passLayout = MetalPassLayout.of(info.subpass().renderPassLayout());
+            int[] outputSlots = passLayout.outputSlots(info.subpass());
+            int[] inputSlots = passLayout.merged ? passLayout.inputSlots(info.subpass()) : MetalShaderCompiler.NO_SLOTS;
+            for (SpvModule shader : info.shaders()) {
+                SpvModule module = shader;
                 int stage = module.type() == ShaderType.VERTEX ? MetalConst.STAGE_VERTEX : MetalConst.STAGE_FRAGMENT;
                 SpvModule.Reflection reflection;
                 try {
@@ -365,7 +410,9 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                 if (!reflection.pushConstants().isEmpty()) {
                     pushStages |= stage;
                 }
-                MetalShaderCompiler.Result msl = MetalShaderCompiler.translate(shader, uniformCount, info.primitiveTopology() == PrimitiveTopology.POINTS);
+                MetalShaderCompiler.Result msl = MetalShaderCompiler.translate(
+                    shader, uniformCount, info.primitiveTopology() == PrimitiveTopology.POINTS, outputSlots, inputSlots
+                );
                 dumpShader(info.name(), module.type() == ShaderType.VERTEX ? "vert" : "frag", msl.source());
                 if (module.type() != ShaderType.VERTEX) {
                     handSource = handShine(info.name(), msl);
@@ -390,6 +437,7 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                 } else {
                     fragLib = lib;
                     fragEntry = msl.entryPoint();
+                    writesDepth = msl.source().contains("[[depth(");
                 }
             }
             if (vertLib == 0L) {
@@ -404,8 +452,13 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                     LOGGER.warn("Ciderlight: held items will not shine, Metal rejected the patched {} shader: {}", info.name(), e.getMessage());
                 }
             }
-            // Build the variant the pipeline will most likely be used with now, the other on demand.
-            pipeline.stateFor(info.depthStencilState() != null);
+            // Build the variant the pipeline will most likely be used with now, the other on demand. A 26.4 pipeline
+            // is compiled for its subpass, so whether its encoder has depth comes from the pass layout; a shader that
+            // writes depth (OIT accumulate, with no depth test of its own) only exists with it.
+            MetalPassLayout layout = MetalPassLayout.of(info.subpass().renderPassLayout());
+            boolean layoutDepth = layout.encoderDepth(info.subpass().renderPassLayout(), info.subpass().index()) >= 0;
+            pipeline.depthOnly = writesDepth;
+            pipeline.stateFor(writesDepth || layoutDepth || info.depthStencilState() != null);
             pipeline.prebuildVariants();
             device.shaders().prebuildFor(pipeline);
             return pipeline;
@@ -418,6 +471,18 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
             }
             throw e;
         }
+    }
+
+    /** The create info under the name Ciderlight classifies the pipeline by (see {@link PipelineNames}). */
+    private static CompiledRenderPipeline.CreateInfo withLegacyName(final CompiledRenderPipeline.CreateInfo info) {
+        String legacy = PipelineNames.legacy(info.name());
+        if (legacy.equals(info.name())) {
+            return info;
+        }
+        return new CompiledRenderPipeline.CreateInfo(
+            legacy, info.shaders(), info.vertexBuffers(), info.attribBindings(), info.uniforms(), info.pushConstantsSize(), info.depthStencilState(),
+            info.polygonMode(), info.cull(), info.colorTargetStates(), info.primitiveTopology(), info.subpass()
+        );
     }
 
     /** Encodes vertex layout and color targets in the int layout mc_pipeline_create expects (minus the depth format). */
@@ -435,30 +500,60 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         return MetalShaders.ENABLED && (pipeline.equals("minecraft:pipeline/clouds") || pipeline.equals("minecraft:pipeline/flat_clouds"));
     }
 
-    private static int[] describe(final BackendRenderPipeline.CreateInfo info, final int alphaMode) {
+    private static int[] describe(final CompiledRenderPipeline.CreateInfo info, final int alphaMode) {
         boolean markerAlpha = alphaMode != ALPHA_VANILLA;
         IntArrayList d = new IntArrayList();
         d.add(info.vertexBuffers().size());
-        for (BackendRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
+        for (CompiledRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
             d.add(vb.bufferSlot());
             d.add(vb.stride());
             d.add(vb.stepRate());
         }
         d.add(info.attribBindings().size());
-        for (BackendRenderPipeline.CreateInfo.AttribBinding attrib : info.attribBindings()) {
+        for (CompiledRenderPipeline.CreateInfo.AttribBinding attrib : info.attribBindings()) {
             d.add(attrib.location());
             d.add(attrib.bufferSlot());
             d.add(attrib.offset());
             d.add(MetalConst.format(attrib.format()));
         }
-        List<ColorTargetState> targets = info.colorTargetStates();
-        d.add(targets.size());
-        for (ColorTargetState target : targets) {
-            if (target == null) {
+        // Color targets by Metal color index. In a merged pass every slot of the pass is declared (Metal checks the
+        // pipeline's formats against the encoder's attachments) and the slots this subpass does not write are masked.
+        List<ColorTargetState> states = info.colorTargetStates();
+        MetalPassLayout passLayout = MetalPassLayout.of(info.subpass().renderPassLayout());
+        int[] outputSlots = passLayout.outputSlots(info.subpass());
+        ColorTargetState[] bySlot;
+        GpuFormat[] formatBySlot;
+        if (passLayout.merged) {
+            bySlot = new ColorTargetState[passLayout.colorSlotCount()];
+            formatBySlot = new GpuFormat[bySlot.length];
+            for (int slot = 0; slot < bySlot.length; slot++) {
+                formatBySlot[slot] = passLayout.slotFormat(slot);
+            }
+        } else {
+            bySlot = new ColorTargetState[outputSlots.length];
+            formatBySlot = new GpuFormat[bySlot.length];
+            for (int i = 0; i < outputSlots.length; i++) {
+                int attachment = info.subpass().colorAttachments().getByte(i);
+                formatBySlot[i] = attachment < 0 ? null : info.subpass().renderPassLayout().attachmentFormats().get(attachment);
+            }
+        }
+        for (int i = 0; i < outputSlots.length && i < states.size(); i++) {
+            if (outputSlots[i] >= 0) {
+                bySlot[outputSlots[i]] = states.get(i);
+            }
+        }
+        d.add(bySlot.length);
+        for (int slot = 0; slot < bySlot.length; slot++) {
+            ColorTargetState target = bySlot[slot];
+            if (formatBySlot[slot] == null) {
                 d.addElements(d.size(), new int[]{-1, 0, 0, 0, 0, 0, 0, 0, 0});
                 continue;
             }
-            d.add(MetalConst.format(target.format()));
+            d.add(MetalConst.format(formatBySlot[slot]));
+            if (target == null) {
+                d.addElements(d.size(), new int[]{0, 0, 0, 0, 0, 0, 0, 0});
+                continue;
+            }
             d.add(target.writeMask());
             if (target.blendFunction().isPresent() && alphaMode != ALPHA_FROM_SHADER) {
                 BlendFunction blend = target.blendFunction().get();
@@ -485,7 +580,8 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
     }
 
     /** The state for a pass with or without depth, for the first-person hand pass with the metal shine where this pipeline has it. */
-    long stateFor(final boolean hasDepth, final boolean hand) {
+    long stateFor(final boolean requestedDepth, final boolean hand) {
+        boolean hasDepth = requestedDepth || this.depthOnly;
         boolean shine = hand && this.handFragmentLibrary != 0L;
         int variant = variant(hasDepth, shine);
         long state = this.states[variant];
@@ -513,6 +609,9 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                 continue;
             }
             for (boolean hasDepth : new boolean[]{true, false}) {
+                if (!hasDepth && this.depthOnly) {
+                    continue;
+                }
                 int variant = variant(hasDepth, hand);
                 if (this.states[variant] == 0L) {
                     this.variantBuilds[variant] = Prebuild.start(() -> this.createState(hasDepth, hand));
@@ -523,16 +622,27 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
 
     private long createState(final boolean hasDepth, final boolean hand) {
         int[] desc = this.baseDescriptor.clone();
-        desc[desc.length - 2] = hasDepth ? DEPTH_FORMAT : -1;
+        desc[desc.length - 2] = hasDepth ? this.depthFormat : -1;
         return MetalNative.pipelineCreate(
             this.device.context(), this.vertexLibrary, this.vertexEntry, hand ? this.handFragmentLibrary : this.fragmentLibrary, this.fragmentEntry, desc,
             hand ? this.name + " (hand)" : this.name
         );
     }
 
+    /** True: uniform slot {@code index} is an input attachment the shader reads from tile memory, not a bound texture. */
+    boolean isTileInput(final int index) {
+        return index < this.tileInputs.length && this.tileInputs[index];
+    }
+
     int @org.jspecify.annotations.Nullable [] skyUniforms() { return this.skyUniforms; }
 
     boolean isSunrise() { return this.name.equals("minecraft:pipeline/sunrise_sunset"); }
+
+    /**
+     * Vanilla 26.4's fade to fog colour below the horizon, which replaced the dark disc that 26.3 drew with the sky
+     * pipeline. Ciderlight's sky already covers below the horizon, as it did then.
+     */
+    boolean isSkyOccluder() { return this.name.equals("minecraft:pipeline/sky_occluder"); }
 
     /** Stride of the per-section instance data, or -1 when the layout is not the expected one. */
     int sectionStride() {
@@ -618,6 +728,31 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
 
     int uniformCount() {
         return this.uniforms.size();
+    }
+
+    /** Binds uniform {@code indices[k]} at Metal slot {@code slots[k]}; the others keep their index. */
+    private void remapUniforms(final int[] indices, final int[] slots) {
+        int count = 0;
+        for (int k = 0; k < indices.length; k++) {
+            this.uniformSlots[indices[k]] = slots[k];
+            count = Math.max(count, slots[k] + 1);
+        }
+        for (int i = 0; i < this.uniformSlots.length; i++) {
+            if (this.uniformStages[i] != 0) {
+                count = Math.max(count, this.uniformSlots[i] + 1);
+            }
+        }
+        this.bindingCount = count;
+    }
+
+    /** Metal slot uniform {@code index} is bound at. */
+    int uniformSlot(final int index) {
+        return this.uniformSlots[index];
+    }
+
+    /** One past the highest Metal slot this pipeline binds. */
+    int bindingCount() {
+        return this.bindingCount;
     }
 
     int uniformStages(final int index) {
