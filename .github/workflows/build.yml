@@ -2,7 +2,7 @@ name: Build Ciderlight
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
     tags: ['v*']
   pull_request:
   workflow_dispatch:

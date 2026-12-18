@@ -2,7 +2,7 @@
 
 **Minecraft, rendered natively on Apple Silicon.**
 
-Ciderlight adds an Apple Metal renderer to Minecraft 26.4.1, next to the game's own OpenGL and Vulkan ones. On a Mac it runs the game at about double the frame rate of vanilla, and adds built-in shaders you can use without OptiFine or Iris.
+Ciderlight adds an Apple Metal renderer to Minecraft 26.4.1 (26.3 is still supported too), next to the game's own OpenGL and Vulkan ones. On a Mac it runs the game at about double the frame rate of vanilla, and adds built-in shaders you can use without OptiFine or Iris.
 
 > **Requires an Apple Silicon Mac (M1 or newer) on macOS 14 or later.**
 > On any other computer, Ciderlight switches itself off and the game runs normally.
@@ -42,6 +42,8 @@ Go to **Options > Video Settings** and click **Ciderlight...** under the graphic
 Below it you can turn **Shadows**, **Waving Plants**, **Water Reflections**, **Water Waves** and **Ambient Occlusion** off one by one (Shadows off saves the most), and set the **Render Scale**. Shadows and Ambient Occlusion change straight away; the rest apply after you restart the game. Pick **Low** on A-series or lower-tier M chips, and **High** on everything else. A-series Macs and the plain M1, M2, M3 and M4 start on Low by themselves; all others start on High.
 
 ## Installing
+
+The steps below use 26.4.1. For 26.3, pick 26.3 instead and the Ciderlight file marked `+26.3`.
 
 ### Modrinth App or Prism Launcher (easiest)
 
