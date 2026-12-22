@@ -164,6 +164,9 @@ static AirVolume march_air(constant FrameData &frame, depth2d<float> nearMap, de
     // somewhat less than at noon: looking towards it, the haze around the sun would glare.
     float3 direct = frame.sunColor.rgb * frame.sunDir.w * (moon ? 0.5 : 1.65 * (1.0 - 0.2 * frame.airNear.z))
                   * smoothstep(0.0, 0.04, frame.sunDir.y) * air_phase(dot(V, frame.sunDir.xyz));
+    // Before sunset, less of it straight towards the sun, where it would bury the disc.
+    // Mostly in front of the open sky: shafts over the ground, and any seen from the side, keep their strength.
+    direct *= 1.0 - (skyRay ? 0.15 : 0.1) * atmosphere_glare(frame) * pow(saturate(dot(V, frame.solarDir.xyz)), 4.0);
     bool lit = any(direct > 0.0);
     // A lightning bolt shines through the air too, with its own shadows: shafts between the trees for a moment.
     bool flash = frame.lightning.w > 0.0;
@@ -438,6 +441,7 @@ fragment float4 composite_fragment(VOut in [[stage_in]],
         color = color * exp(-extinction * waterDistance)
               + volumetric_scattering(volumetric, in.uv, min(waterDistance / 48.0, 1.0), true);
     } else {
+        float3 drawnSky = color;
         float4 fog = air_sample(volumetric, extinctionHistory, in.uv, min(dist / air_range(frame), 1.0), isSky);
         // Clouds take less of the haze than the ground does: most of the air is below them, and they should stand
         // out white against the sky rather than melt into it.
@@ -482,6 +486,7 @@ fragment float4 composite_fragment(VOut in [[stage_in]],
             // Weaker at golden hour: with the sun low, the shafts land on the already bright horizon and glare.
             color += rayCol * shafts * 0.10 * (1.0 - 0.45 * frame.airNear.z) * shaftStrength * smoothstep(0.1, 0.6, frame.fogParams.x);
         }
+        if (isSky) color = atmosphere_sun_haze(frame, V, drawnSky, color);
     }
 
 #ifdef MC_DEBUG_AO

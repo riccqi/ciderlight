@@ -69,6 +69,14 @@ static float3 air_density_layers(AirMedium medium, Noise noise, float3 world) {
     return float3(ground, veil, haze) * medium.scale;
 }
 
+// The hours before sunset (and after sunrise), while the low sun is still white: 1 through late afternoon, 0 by day
+// and once the sunset colours take over. Haze, glow and shafts all pile up around the sun then, on a sky that is
+// already pale, and would clip to white and swallow the square sun.
+static float atmosphere_glare(constant FrameData &frame) {
+    if (frame.solarDir.w < 0.5) return 0.0;
+    return smoothstep(0.02, 0.22, frame.solarDir.y) * (1.0 - smoothstep(0.42, 0.75, frame.solarDir.y));
+}
+
 // An inexpensive directional atmosphere palette, inspired by scattering rather than an HDR atmosphere solver.
 // Uses the actual solar elevation, so twilight stays continuous when the shadow light switches to the moon.
 static float3 atmosphere_sky(constant FrameData &frame, float3 direction) {
@@ -93,12 +101,38 @@ static float3 atmosphere_sky(constant FrameData &frame, float3 direction) {
     colour = mix(colour, float3(0.96, 0.42, 0.22), sunset * 0.8);
     // A softer violet band opposite the sun instead of a uniformly orange sky.
     colour += float3(0.075, 0.017, 0.065) * twilight * horizon * pow(1.0 - towardSun, 2.0);
-    float forward = pow(saturate(dot(V, sun)), 18.0);
+    // Late in the afternoon the haze around the sun turns golden rather than white:
+    // it still glows, but the sun's disc stands out from it.
+    float glare = atmosphere_glare(frame);
+    float around = saturate(dot(V, sun));
+    colour *= 1.0 - glare * float3(0.0, 0.06, 0.18) * pow(around, 6.0);
+    float forward = pow(around, 18.0);
     colour += float3(0.13, 0.09, 0.045) * forward * day * (1.0 - frame.params.y);
     float rain = saturate(frame.params.y);
     float3 overcast = mix(float3(0.014, 0.018, 0.026), float3(0.40, 0.43, 0.47), day);
     overcast *= mix(0.82, 1.15, horizon);
     return max(mix(colour, overcast, rain * 0.88), 0.0);
+}
+
+// Keeps the haze in front of the open sky below the brightness of the sun's disc while the sun is up. In thick mist the
+// scattered light alone goes far past white, and a wide white patch would swallow the square sun for half the day.
+// Below the knee nothing changes; above it the glow still rises towards the sun, golden late in the day.
+// `scene` is the sky as drawn (with the sun), `colour` the same after haze and shafts.
+static float3 atmosphere_sun_haze(constant FrameData &frame, float3 V, float3 scene, float3 colour) {
+    if (frame.solarDir.w < 0.5) return colour;
+    float amount = smoothstep(0.02, 0.22, frame.solarDir.y) * (1.0 - saturate(frame.params.y))
+                 * smoothstep(0.2, 0.8, dot(V, frame.solarDir.xyz));
+    if (amount <= 0.0) return colour;
+    float3 sky = atmosphere_sky(frame, V);
+    // By luminance, so the sky keeps its hue instead of greying.
+    const float knee = 0.80, room = 0.18;
+    float light = dot(colour, float3(0.2126, 0.7152, 0.0722));
+    float glow = 1.0 - exp(-max(light - knee, 0.0) / (room * 1.8));
+    float3 haze = colour * ((min(light, knee) + room * glow) / max(light, 1e-4));
+    haze *= mix(float3(1.0), float3(1.03, 0.985, 0.86), glow * atmosphere_glare(frame));
+    // The disc is what was drawn brighter than the sky behind it (blue: the glow around it is the least blue).
+    float disc = smoothstep(0.45, 0.95, (scene.b - sky.b) / max(1.0 - sky.b, 0.05));
+    return mix(colour, mix(haze, max(colour, float3(1.0)), disc), amount);
 }
 
 static float3 atmosphere_ambient(constant FrameData &frame) {
