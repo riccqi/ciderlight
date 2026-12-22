@@ -21,6 +21,7 @@ public final class PipelineNames {
         Map.entry("block_cutout", "cutout_block"),
         Map.entry("block_translucent", "translucent_block"),
         Map.entry("particles_opaque", "opaque_particle"),
+        Map.entry("particles_weather", "weather"),
         Map.entry("clouds_flat", "flat_clouds"),
         Map.entry("sky_disc", "sky"),
         // Lightning is the quads variant of the additive effect pipeline; the dragon's rays are the triangles one.

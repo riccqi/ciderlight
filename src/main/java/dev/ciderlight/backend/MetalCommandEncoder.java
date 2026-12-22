@@ -448,12 +448,16 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
         boolean main = this.currentRenderPass.isMain();
         this.currentRenderPass = null;
         if (main) {
-            long start = System.nanoTime();
-            this.device.shaders().endMain(this.frame());
-            if (HitchTrace.ENABLED) {
-                HitchTrace.mark("mainEnd");
-                HitchTrace.add(HitchTrace.SHADERS, System.nanoTime() - start);
-            }
+            this.finishWorld();
+        }
+    }
+
+    void finishWorld() {
+        long start = System.nanoTime();
+        this.device.shaders().endMain(this.frame());
+        if (HitchTrace.ENABLED) {
+            HitchTrace.mark("mainEnd");
+            HitchTrace.add(HitchTrace.SHADERS, System.nanoTime() - start);
         }
     }
 

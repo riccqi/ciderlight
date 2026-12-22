@@ -26,6 +26,7 @@ public final class PipelineNamesChecks {
         expect(p + "block_cutout", p + "cutout_block");
         expect(p + "block_translucent", p + "translucent_block");
         expect(p + "particles_opaque", p + "opaque_particle");
+        expect(p + "particles_weather", p + "weather");
         expect(p + "clouds_flat", p + "flat_clouds");
         expect(p + "sky_disc", p + "sky");
         expect(p + "sky_occluder", p + "sky_occluder"); // skipped after Ciderlight's sky (MetalRenderPipeline.isSkyOccluder)
