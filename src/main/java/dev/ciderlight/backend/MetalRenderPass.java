@@ -27,7 +27,7 @@ public class MetalRenderPass implements RenderPassBackend {
     private final int width;
     private final int height;
     private final boolean hasDepth;
-    private final boolean main;
+    private boolean main;
     /** The first-person "Item in hand" pass: item pipelines use their variant with the metal shine. */
     private final boolean hand;
     /** Set when another pipeline has bound its own resources over the slots MetalShaders.bindFrame fills for terrain. */
@@ -99,8 +99,30 @@ public class MetalRenderPass implements RenderPassBackend {
     private void splitForReflections() {
         this.split = true;
         this.enc = this.encoder.splitMainPass(this, this.mainColorTexture, this.mainDepthTexture, this.width, this.height);
-        this.appliedPipeline = null;
+        this.restoreEncoderState();
         this.applyPipeline();
+    }
+
+    // Vanilla draws precipitation last. Composite the world first so rain and snow
+    // use their own lightmap and distance, independent of the depth behind them.
+    private void splitForWeather() {
+        if (this.device.isDebuggingEnabled()) {
+            for (int i = 0; i < this.debugGroups; i++) MetalNative.passPopDebug(this.enc);
+        }
+        this.end();
+        this.main = false; // submitRenderPass must not composite the world twice
+        this.encoder.finishWorld();
+        MetalNative.profileLabel("Weather");
+        this.enc = MetalNative.passBegin(this.encoder.frame(), new long[]{this.mainColorTexture}, new int[]{0},
+            0, new float[4], this.mainDepthTexture, 0, false, 0.0, this.width, this.height);
+        if (this.device.isDebuggingEnabled()) {
+            for (int i = 0; i < this.debugGroups; i++) MetalNative.passPushDebug(this.enc, "Weather");
+        }
+        this.restoreEncoderState();
+    }
+
+    private void restoreEncoderState() {
+        this.appliedPipeline = null;
         MetalNative.passSetScissor(this.enc, this.scissorX, this.scissorY, this.scissorW, this.scissorH, this.width, this.height);
         if (this.viewport != null) {
             MetalNative.passSetViewport(this.enc, this.viewport[0], this.viewport[1], this.viewport[2], this.viewport[3]);
@@ -148,6 +170,9 @@ public class MetalRenderPass implements RenderPassBackend {
     public void setPipeline(final BackendRenderPipeline pipeline) {
         if (!(pipeline instanceof MetalRenderPipeline metalPipeline)) {
             throw new IllegalArgumentException("Pipeline must be instance of MetalRenderPipeline");
+        }
+        if (this.main && metalPipeline.name().equals("minecraft:pipeline/weather")) {
+            this.splitForWeather();
         }
         this.pipeline = metalPipeline;
         this.primitive = metalPipeline.primitive();

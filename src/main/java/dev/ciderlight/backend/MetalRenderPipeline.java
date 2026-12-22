@@ -221,6 +221,30 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
         return new MetalShaderCompiler.Result(patched, msl.entryPoint());
     }
 
+    private static MetalShaderCompiler.Result softenRain(final String pipeline, final MetalShaderCompiler.Result msl) {
+        if (!MetalShaders.ENABLED || !pipeline.equals("minecraft:pipeline/weather")) {
+            return msl;
+        }
+        String sample = "Sampler0.sample(Sampler0Smplr, in.texCoord0)";
+        String anchor = "float4 param = color;";
+        int entry = msl.source().lastIndexOf(anchor);
+        if (!msl.source().contains("float4 color = (" + sample + " * in.vertexColor)") || entry < msl.source().indexOf(sample)) {
+            LOGGER.warn("Ciderlight: unexpected weather shader layout in {}, keeping vanilla precipitation", pipeline);
+            return msl;
+        }
+        // Rain and snow share this pipeline. Match the blue rain texels before lightmap tinting.
+        // Scale opacity after vanilla's alpha test so the thin ends of streaks survive.
+        String patched = msl.source().substring(0, entry).replace("float4 color = (" + sample,
+            "float4 mcWeather = " + sample + ";\n    float4 color = (mcWeather") + """
+            if (mcWeather.b > 1.3 * mcWeather.r && mcWeather.b > 1.1 * mcWeather.g) {
+                // Lift dim lightmap values to suggest scattered skylight on the drops.
+                color.rgb = sqrt(saturate(color.b)) * float3(0.80, 0.90, 1.0);
+                color.a *= 0.34;
+            }
+            """ + msl.source().substring(entry);
+        return new MetalShaderCompiler.Result(patched, msl.entryPoint());
+    }
+
     /**
      * Vanilla's lightning bolt is a pale, mostly transparent grey. With Ciderlight shaders on it is drawn several
      * times brighter, so its additive layers build up to a white-hot core with a wide glow.
@@ -373,6 +397,7 @@ public final class MetalRenderPipeline implements BackendRenderPipeline, Destroy
                 if (module.type() != ShaderType.VERTEX) {
                     msl = opaqueClouds(info.name(), msl);
                     msl = brightLightning(info.name(), msl);
+                    msl = softenRain(info.name(), msl);
                 } else {
                     msl = shadedClouds(info.name(), msl);
                     msl = sunlitClouds(info.name(), msl);

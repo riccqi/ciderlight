@@ -446,7 +446,15 @@ fragment float4 composite_fragment(VOut in [[stage_in]],
         // Clouds take less of the haze than the ground does: most of the air is below them, and they should stand
         // out white against the sky rather than melt into it.
         bool cloud = !isSky && frame.cameraPos.w > -1.0e8 && worldPos.y > frame.cameraPos.w - 0.5;
-        color = mix(color * saturate(fog.a) + fog.rgb, color, cloud ? 0.6 : 0.0);
+        // Preserve the cooler overcast sky through the warm far-plane haze during rain.
+        float keep = cloud ? 0.6 : (isSky ? 0.90 * saturate(frame.params.y) : 0.0);
+        color = mix(color * saturate(fog.a) + fog.rgb, color, keep);
+        // Bring cool skylight back into the rainy horizon as direct sunlight fades.
+        if ((isSky || cloud) && frame.solarDir.w > 0.5) {
+            float dusk = 1.0 - smoothstep(0.12, 0.38, abs(frame.solarDir.y));
+            float rainLight = saturate(frame.params.y) * dusk * (cloud ? 0.72 : 1.0);
+            color += float3(0.125, 0.185, 0.305) * rainLight;
+        }
         // Aerial perspective: far terrain fades into the colour of the sky behind it, little within a hundred blocks
         // and most of the way at the edge of the render distance, so hills stack up in paler layers. It follows the
         // render distance, and stays out of caves.
