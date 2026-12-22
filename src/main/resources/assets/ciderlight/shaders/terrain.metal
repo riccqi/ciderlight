@@ -527,15 +527,16 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
                 // water (the leaves' cut-out pattern decides which columns, so they cannot be told apart alone).
                 // A ray that ended far behind what is on screen there has gone well past the thing it passed behind
                 // and is only hidden by a canopy in front: it shows the sky too, unless the neighbouring column hit
-                // something (then it is a ray that slipped through a reflected tree and takes its colour).
-                float farBehind = smoothstep(16.0, 48.0, hit.behind) * (1.0 - besideHit);
-                float3 lostColor = hit.distance > 0.0 ? opaqueColor.sample(nearestClamp, hit.uv).rgb : deep;
+                // something (then it is a ray that slipped through a reflected tree and takes its colour), or there is
+                // no open sky around where it ended (a forest or a bank: the sky would be a bright, flickering patch).
+                float farBehind = smoothstep(16.0, 48.0, hit.behind) * (1.0 - besideHit) * smoothstep(0.1, 0.4, hit.open);
+                float3 lostColor = hit.distance > 0.0 ? reflection_colour(opaqueColor, opaqueDepth, depthCoef, hit.uv) : deep;
                 reflColor = mix(reflColor, lostColor, hit.hidden * (1.0 - besideNothing) * (1.0 - farBehind) * traced
                                                       * (1.0 - smoothstep(0.1, 0.5, R.y)));
                 if (hit.confidence > 0.0) {
-                    // Fetch the same texel whose depth was validated. Linear colour filtering could
-                    // pull an unrelated foreground neighbour back into the reflection at silhouettes.
-                    reflColor = mix(reflColor, opaqueColor.sample(nearestClamp, hit.uv).rgb, hit.confidence * traced);
+                    // Averaged around the validated texel. Plain linear colour filtering could pull an
+                    // unrelated foreground neighbour back into the reflection at silhouettes.
+                    reflColor = mix(reflColor, reflection_colour(opaqueColor, opaqueDepth, depthCoef, hit.uv), hit.confidence * traced);
                 }
             }
             float fresnel = mirror * (1.0 - foam);

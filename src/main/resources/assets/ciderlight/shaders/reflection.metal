@@ -9,6 +9,8 @@ struct ReflectionHit {
     float hidden;
     // For a lost ray (`hidden` above 0): how far (in blocks) behind what is on screen there it ended.
     float behind;
+    // For a lost ray: how much open sky surrounds the place on screen where it ended, 0 to 1.
+    float open;
 };
 
 static float3 reflection_eye(float4x4 vp) {
@@ -58,11 +60,13 @@ constant int REFLECTION_STEPS = 12;
 constant float REFLECTION_STEP_GROWTH = 1.6;
 constant int REFLECTION_CROSSINGS = 1;
 constant int REFLECTION_SIDESTEPS = 0;
+constant int REFLECTION_TAPS = 4;
 #else
 constant int REFLECTION_STEPS = 24;
 constant float REFLECTION_STEP_GROWTH = 1.25;
 constant int REFLECTION_CROSSINGS = 3;
 constant int REFLECTION_SIDESTEPS = 6;
+constant int REFLECTION_TAPS = 8;
 #endif
 
 // A ray that passes behind something much nearer the camera (a block or a tree in front of far water) cannot see what
@@ -115,6 +119,71 @@ static float reflection_hidden(float4 previous, float4 clip, float4 clipOrigin, 
     return clipStep.w > 0.0 && clip.w - previous.z < clipOrigin.w ? 0.0 : 1.0;
 }
 
+// The scene's colour where a ray hit it, averaged over the pixels around `uv`. Leaves and grass are bright and dark texels
+// a pixel or two across: copying the single texel a ray lands on swaps one for the other with the slightest movement of
+// the camera, and a whole mirrored canopy flickers while walking. Pixels clearly nearer the camera than the hit are left
+// out, so that an object in front does not bleed into the reflection of what is beside it, and so is the open sky, which
+// would turn the dark scene under a canopy pale.
+static float3 reflection_colour(texture2d<float> scene, depth2d<float> depth, float2 coefficients, float2 uv) {
+    constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+    float3 centre = scene.sample(nearest, uv).rgb;
+    float sampled = depth.sample(nearest, uv);
+    if (sampled <= 0.0) return centre;
+    float hitW = coefficients.y / (sampled - coefficients.x);
+    float closest = hitW - (1.0 + 0.04 * hitW);
+    float2 pixel = 1.0 / float2(depth.get_width(), depth.get_height());
+    float3 sum = centre * 2.0;
+    float weight = 2.0;
+    for (int i = 0; i < REFLECTION_TAPS; i++) {
+        // Two rings of four, the outer one turned by 45 degrees.
+        const float2 ring[8] = { float2(-1.5, 0), float2(1.5, 0), float2(0, -1.5), float2(0, 1.5),
+                                 float2(-2, -2), float2(2, -2), float2(-2, 2), float2(2, 2) };
+        float2 p = uv + ring[i] * pixel;
+        float d = depth.sample(nearest, p);
+        if (d <= 0.0 || coefficients.y / (d - coefficients.x) < closest) continue;
+        sum += scene.sample(nearest, p).rgb;
+        weight += 1.0;
+    }
+    return sum / weight;
+}
+
+// How much of the screen around `uv` is open sky, 0 to 1. A ray that ends behind the ragged edge of a lone canopy most likely
+// goes on to the sky around it; one that ends behind a forest or a bank does not, however far behind it is.
+static float reflection_open(depth2d<float> depth, float2 uv) {
+    constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+    float2 pixel = 1.0 / float2(depth.get_width(), depth.get_height());
+    const float2 around[8] = { float2(-5, 0), float2(5, 0), float2(0, -5), float2(0, 5),
+                               float2(-10, -10), float2(10, -10), float2(-10, 10), float2(10, 10) };
+    float sky = 0.0;
+    for (int i = 0; i < 8; i++) {
+        sky += depth.sample(nearest, uv + around[i] * pixel) <= 0.0 ? 0.125 : 0.0;
+    }
+    return sky;
+}
+
+// The result for a ray that never found a clean hit, last seen at `last` (at clip `clip`). If it ended behind something,
+// what it reflects is unknown, and the first thing it passed behind stands in for it (terrain.metal), also under a
+// `fallback` that is itself only partly trusted: that used to fade to the bright sky instead, in pale flickering patches
+// along a wooded shore.
+static ReflectionHit reflection_lost(depth2d<float> depth, ReflectionHit fallback, float4 last, float4 clip, float4 clipOrigin,
+                                     float4 clipStep, float2 lostUV, float lostT, float lostWeight) {
+    float hidden = reflection_hidden(last, clip, clipOrigin, clipStep);
+    if (hidden <= 0.0) return fallback;
+    if (lostT > 0.0) {
+        if (fallback.confidence == 0.0) {
+            fallback.uv = lostUV;
+            fallback.distance = lostT;
+        }
+        hidden *= lostWeight;
+        fallback.behind = last.z;
+        fallback.open = reflection_open(depth, last.xy);
+    } else if (fallback.confidence > 0.0) {
+        return fallback;
+    }
+    fallback.hidden = hidden;
+    return fallback;
+}
+
 static ReflectionHit trace_reflection(depth2d<float> depth, float4x4 vp, float3 origin, float3 direction) {
     ReflectionHit miss = {float2(0.0), 0.0, 0.0};
     float2 coefficients = reflection_depth_coefficients(vp);
@@ -146,9 +215,7 @@ static ReflectionHit trace_reflection(depth2d<float> depth, float4x4 vp, float3 
         float t = min(previousT + stride, 128.0);
         float4 sample = reflection_probe(depth, coefficients, clipOrigin + clipStep * t, shift);
         if (sample.w == 0.0) {
-            fallback.hidden = fallback.confidence > 0.0 ? 0.0 : reflection_hidden(previous, clipOrigin + clipStep * previousT, clipOrigin, clipStep);
-            if (fallback.hidden > 0.0 && lostT > 0.0) { fallback.uv = lostUV; fallback.distance = lostT; fallback.hidden *= lostWeight; fallback.behind = previous.z; }
-            return fallback;
+            return reflection_lost(depth, fallback, previous, clipOrigin + clipStep * previousT, clipOrigin, clipStep, lostUV, lostT, lostWeight);
         }
         if (sample.z >= 0.0 && previous.z < 0.0) {
             float low = previousT, high = t;
@@ -211,7 +278,13 @@ static ReflectionHit trace_reflection(depth2d<float> depth, float4x4 vp, float3 
                     lostWeight = confidence * (clipStep.w > 0.0 ? reflection_clearance(depth, coefficients, refined.xy, clipOrigin.w) : 1.0);
                 }
             }
-            if (++refinements >= REFLECTION_CROSSINGS) return fallback;
+            if (++refinements >= REFLECTION_CROSSINGS) {
+                // Out of budget: where the ray would end tells whether it comes out into the open or stays hidden.
+                float4 endClip = clipOrigin + clipStep * 128.0;
+                float4 end = reflection_probe(depth, coefficients, endClip, shift);
+                if (end.w == 0.0) { end = refined; endClip = hitClip; }
+                return reflection_lost(depth, fallback, end, endClip, clipOrigin, clipStep, lostUV, lostT, lostWeight);
+            }
             // More than a block behind what is visible there: the ray is passing behind an object nearer the camera,
             // not through it. Carry on in the scene beside it.
             if (refined.z > 1.0) {
@@ -228,7 +301,5 @@ static ReflectionHit trace_reflection(depth2d<float> depth, float4x4 vp, float3 
         previousT = t;
         stride *= REFLECTION_STEP_GROWTH;
     }
-    fallback.hidden = fallback.confidence > 0.0 ? 0.0 : reflection_hidden(previous, clipOrigin + clipStep * previousT, clipOrigin, clipStep);
-    if (fallback.hidden > 0.0 && lostT > 0.0) { fallback.uv = lostUV; fallback.distance = lostT; fallback.hidden *= lostWeight; fallback.behind = previous.z; }
-    return fallback;
+    return reflection_lost(depth, fallback, previous, clipOrigin + clipStep * previousT, clipOrigin, clipStep, lostUV, lostT, lostWeight);
 }
